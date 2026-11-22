@@ -38,6 +38,20 @@ from .thinking import is_glm53 as _is_glm53  # noqa: E402,F401
 from .thinking import is_mistral_native as _is_mistral_native  # noqa: E402
 from .thinking import local_template_family as _local_template_family  # noqa: E402
 from .thinking import local_wire_effort as _local_wire_effort  # noqa: E402
+from .thinking import local_ladder as _local_ladder  # noqa: E402
+from .thinking import wire_effort as _wire_effort  # noqa: E402
+
+
+def _local_ladder_started(model: str):
+    """The model's ladder; also starts the server probe the first time a model is seen."""
+    try:
+        from . import effort_probe
+
+        base, key = effort_probe.local_endpoint()
+        effort_probe.ensure(base, key, model)
+    except Exception:
+        pass
+    return _local_ladder(model)
 
 
 def _hermes_home() -> Path:
@@ -300,14 +314,16 @@ def _reasoning_capabilities(
             "labels": {"none": "Off", "high": "On"},
             "current": "none" if effort == "none" else "high",
         }
-    elif local and _local_template_family(model):
-        # See LOCAL_TEMPLATE_EFFORTS: the template's real rungs, plus Hermes's thinking-off.
-        family = _local_template_family(model) or ""
+    elif local and _local_ladder_started(model):
+        # The rungs the SERVER accepts (effort_probe), else the measured family table,
+        # plus Hermes's thinking-off.
+        ladder = _local_ladder(model) or {}
         reasoning = {
             "mode": "effort",
-            "levels": ["none", *LOCAL_TEMPLATE_EFFORTS[family]],
+            "levels": ["none", *ladder["rungs"]],
             "labels": {"none": "Off"},
-            "current": effort if effort == "none" else (_local_wire_effort(effort, family) or effort),
+            "current": effort if effort == "none" else (_wire_effort(effort, model) or effort),
+            "source": ladder["source"],
         }
     elif local:
         # The local serving stack (patched qwen-family templates) validates effort levels —
