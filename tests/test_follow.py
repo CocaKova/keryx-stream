@@ -108,7 +108,7 @@ TURN_LIVE = [
     _ev(3, "message.delta", {"text": "Hel"}),          # duplicate of the replay: dropped
     _ev(4, "message.delta", {"text": "lo"}),
     _ev(5, "message.delta", {"text": None}),           # segment boundary before the tool
-    _ev(6, "tool.start", {"tool_id": "c1", "name": "terminal", "args": {"command": "ls"}}),
+    _ev(6, "tool.start", {"tool_id": "c1", "name": "terminal", "context": "ls", "args": {"command": "ls"}}),
     _ev(7, "thinking.delta", {"text": "(spinner)"}),   # never reasoning
     _ev(8, "tool.complete", {"tool_id": "c1", "name": "terminal", "is_error": False,
                              "duration_s": 0.25, "result": {"output": "a b"}}),
@@ -134,7 +134,7 @@ async def test_follower_replays_streams_and_detaches():
         assert text == "HelloDone."                     # replay + live, the duplicate dropped once
         assert ("segment", None) in events
         tools = [json.loads(t) for e, t in events if e == "tool"]
-        assert tools[0] == {"phase": "start", "name": "terminal", "preview": "{'command': 'ls'}"}
+        assert tools[0] == {"phase": "start", "name": "terminal", "preview": "ls"}
         assert tools[1]["phase"] == "end" and tools[1]["ok"] is True and tools[1]["ms"] == 250
         assert json.loads(dict(events)["usage"]) == {"used": 1200, "max": 32000, "model": "m"}
         assert events[-1] == ("stop", "Hello\n\nDone.")
@@ -303,6 +303,13 @@ def test_translator_tool_error_and_diff():
     end, diff = (json.loads(x) for _, x in out)
     assert end["phase"] == "end" and end["ok"] is False and end["error"] == "boom"
     assert diff["phase"] == "diff" and (diff["added"], diff["removed"]) == (2, 1)
+
+
+def test_translator_tool_start_falls_back_to_args():
+    t = EventTranslator()
+    t.feed("message.start", {})
+    (_, frame), = t.feed("tool.start", {"name": "read_file", "args": {"path": "a.txt"}})
+    assert json.loads(frame)["preview"] == "{'path': 'a.txt'}"
 
 
 def test_translator_status_kinds():

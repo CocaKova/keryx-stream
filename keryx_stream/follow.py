@@ -181,7 +181,9 @@ class EventTranslator:
                     out.append(("interim", text))
         elif event_type == "tool.start":
             name = p.get("name") or p.get("tool_name")
-            args = p.get("args") or p.get("preview") or p.get("context") or ""
+            # The gateway's own one-line preview (build_tool_preview) reads better on a phone
+            # than a raw args dict; the args are the fallback, as the hooks send them.
+            args = p.get("context") or p.get("preview") or p.get("args") or ""
             out += self._close_run()
             out.append(("tool", json.dumps(tool_start_frame(name, args))))
         elif event_type == "tool.complete":
