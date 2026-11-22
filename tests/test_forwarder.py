@@ -107,3 +107,30 @@ def test_close_is_idempotent_after_stop():
         mod.urllib.request.urlopen = orig
     # Worker consumed _STOP and returned; a second close must not hang.
     fwd.close(timeout=1.0)
+
+
+def test_failures_are_warnings_rate_limited(caplog, monkeypatch):
+    """0.9.0: a forward that never arrives must show at the default log level, once a minute."""
+    import logging
+
+    import keryx_stream.forwarder as mod
+    from keryx_stream.ratelog import RateLimitedLog
+
+    now = [0.0]
+    monkeypatch.setattr(mod, "_warn", RateLimitedLog(mod.logger, interval_s=60.0, clock=lambda: now[0]))
+    fwd = Forwarder.__new__(Forwarder)
+    fwd._url, fwd._token = "http://127.0.0.1:1/keryx/publish", "tok"
+
+    def unreachable(request, timeout=None):
+        raise ConnectionRefusedError(111, "refused")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", unreachable)
+    with caplog.at_level(logging.WARNING, logger="keryx_stream.forwarder"):
+        for _ in range(5):
+            fwd._post("local", "s1", "delta", "x")
+        now[0] = 61.0
+        fwd._post("local", "s1", "delta", "x")
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(lines) == 2
+    assert "unreachable" in lines[0] and "ConnectionRefusedError" in lines[0]
+    assert "4 more like this" in lines[1]

@@ -6,6 +6,9 @@ is fully decoupled. Routes:
 
   GET  /keryx/stream?platform=<p>&chat_id=<id>  — transient SSE of one turn's
        token deltas (event: delta / segment / reasoning / stop / ping).
+       ``platform=local`` (+ optional ``profile=<name>``) also starts a read-only
+       follower on the gateway's own socket for that stored session (follow.py,
+       0.9.0), so a turn run by another client streams here too.
   POST /keryx/publish                           — bearer-authed ingest for
        non-hub processes (forward mode): same frames the hooks emit, published
        into this process's hub. Master key only.
@@ -43,6 +46,7 @@ import hmac
 import json
 import logging
 
+from . import follow as follow_mod
 from . import pairing, phone, tour
 from . import toolsets as toolsets_mod
 from . import update_channel as update_channel_mod
@@ -80,6 +84,26 @@ def build_app(config) -> object:
 
     devices = DeviceTokens()
 
+    # Read-only followers for sessions another client runs (follow.py). Their frames go through
+    # the same hub, marked so the hub can tell them from the plugin's own hook frames.
+    def _follow_publish(platform, chat_id, event, text):
+        probe.note_event(event, text)
+        hub.publish_threadsafe(platform, chat_id, event, text, origin="follow")
+
+    follow_on = bool(getattr(config, "follow", True))
+    follows = follow_mod.FollowManager(
+        publish=_follow_publish,
+        native_recent=lambda platform, chat_id: hub.native_recent(
+            platform, chat_id, within=follow_mod.NATIVE_WINDOW_S))
+    follow_ok: list[bool] = []  # memo of follow_mod.supported() (an import probe)
+
+    def _can_follow() -> bool:
+        if not follow_on:
+            return False
+        if not follow_ok:
+            follow_ok.append(follow_mod.supported())
+        return follow_ok[0]
+
     def check_auth(request: web.Request, master_only: bool = False) -> web.Response | None:
         if not config.token:
             # A token that appeared after startup (.env edited, secret source
@@ -106,7 +130,8 @@ def build_app(config) -> object:
         update_channel_ok = await asyncio.to_thread(update_channel_mod.supported)
         feats = await asyncio.to_thread(
             features, panel_features=request.app[_PANELS_KEY],
-            proxy=bool(config.upstream_url), probe=probe, update_channel=update_channel_ok)
+            proxy=bool(config.upstream_url), probe=probe, update_channel=update_channel_ok,
+            follow=await asyncio.to_thread(_can_follow))
         hints = await asyncio.to_thread(probe.hints)
         return web.json_response({
             "ok": True, "plugin": "keryx-stream", "version": __version__,
@@ -135,6 +160,9 @@ def build_app(config) -> object:
         )
         await resp.prepare(request)
         sub = hub.subscribe(platform, chat_id)
+        followed = None
+        if str(platform).strip().lower() == follow_mod.FOLLOW_PLATFORM and await asyncio.to_thread(_can_follow):
+            followed = follows.attach(chat_id, request.query.get("profile", "").strip())
         try:
             while True:
                 try:
@@ -154,6 +182,8 @@ def build_app(config) -> object:
             pass
         finally:
             hub.unsubscribe(platform, chat_id, sub)
+            if followed is not None:
+                follows.detach(followed)
         try:
             await resp.write_eof()
         except Exception:
@@ -351,6 +381,11 @@ def build_app(config) -> object:
 
     app = web.Application(middlewares=[make_scope_middleware()])
     app[_PANELS_KEY] = []
+
+    async def _close_follows(_app):
+        await follows.close()
+
+    app.on_cleanup.append(_close_follows)
     app.router.add_get("/keryx/health", handle_health)
     app.router.add_get("/keryx/stream", handle_stream)
     app.router.add_post("/keryx/publish", handle_publish)

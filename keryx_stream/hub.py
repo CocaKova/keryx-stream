@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 
 logger = logging.getLogger("keryx_stream.hub")
 
@@ -41,6 +42,10 @@ class KeryxStreamHub:
     def __init__(self) -> None:
         self._subs: dict[tuple[str, str], list[_Subscription]] = {}
         self._lock = threading.Lock()
+        # Last time a frame for a key came from the plugin's own hooks or a forwarder (anything
+        # but a follower, follow.py). A follower stands down while this is fresh, so a turn is
+        # never painted twice. Bounded: only keys published in the last window are kept.
+        self._native_at: dict[tuple[str, str], float] = {}
 
     @staticmethod
     def _key(platform: str, chat_id: str) -> tuple[str, str]:
@@ -70,13 +75,25 @@ class KeryxStreamHub:
         with self._lock:
             return bool(self._subs.get(self._key(platform, chat_id)))
 
+    def native_recent(self, platform: str, chat_id: str, within: float = 5.0) -> bool:
+        """A hook or forwarded frame was published under this key in the last ``within`` s."""
+        at = self._native_at.get(self._key(platform, chat_id))
+        return at is not None and time.monotonic() - at < within
+
     def publish_threadsafe(
-        self, platform: str, chat_id: str, event: str, text: str | None
+        self, platform: str, chat_id: str, event: str, text: str | None,
+        *, origin: str = "native",
     ) -> None:
-        """Mirror one stream event to every subscriber. Never raises, never blocks."""
+        """Mirror one stream event to every subscriber. Never raises, never blocks.
+        ``origin="follow"`` marks a follower's frame (follow.py); everything else is native."""
         key = self._key(platform, chat_id)
         with self._lock:
             subs = list(self._subs.get(key, ()))
+            if origin != "follow" and subs:
+                now = time.monotonic()
+                self._native_at[key] = now
+                if len(self._native_at) > 256:
+                    self._native_at = {k: t for k, t in self._native_at.items() if now - t < 60.0}
         for sub in subs:
             try:
                 sub.loop.call_soon_threadsafe(self._offer, sub.queue, (event, text))

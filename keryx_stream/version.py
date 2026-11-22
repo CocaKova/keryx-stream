@@ -10,7 +10,7 @@ turn the first into the second.
 """
 from __future__ import annotations
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 # Oldest Hermes whose plugin surface this release relies on: the streaming
 # observer hooks with ``turn_id``/``iteration`` in their payloads
@@ -29,7 +29,7 @@ CORE_FEATURES = ("stream", "stream.chat_key", "publish", "toolsets", "pair", "to
 
 
 def features(*, panel_features=(), proxy: bool = False, probe=None,
-             update_channel: bool = False) -> list[str]:
+             update_channel: bool = False, follow: bool = False) -> list[str]:
     """The feature list for /keryx/health.
 
     ``panel_features`` is what ``panels.register_panel_routes`` actually mounted
@@ -37,7 +37,10 @@ def features(*, panel_features=(), proxy: bool = False, probe=None,
     :class:`keryx_stream.probe.Probe`, which knows which hooks registered, which
     payload fields have been seen and which events were fed. ``update_channel``
     is :func:`keryx_stream.update_channel.supported`: this Hermes keeps a
-    per-install update channel the app can read and switch.
+    per-install update channel the app can read and switch. ``follow`` is
+    :func:`keryx_stream.follow.supported` (and not switched off): ``stream.follow``
+    tells the app that ``/keryx/stream?platform=local&chat_id=<stored id>`` streams a
+    turn some other client runs (0.9.0), so it can stop polling for it.
     """
     out = list(CORE_FEATURES)
     if probe is not None:
@@ -47,4 +50,6 @@ def features(*, panel_features=(), proxy: bool = False, probe=None,
         out.append("proxy")
     if update_channel:
         out.append("update_channel")
+    if follow:
+        out.append("stream.follow")
     return out

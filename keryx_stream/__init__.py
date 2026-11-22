@@ -94,6 +94,9 @@ class PluginConfig:
     # Offer the text-message tools (phone.py) to Keryx's sessions; ``texts: false`` turns them
     # off here. The phone has its own switches too, off until the user turns them on.
     texts: bool = True
+    # Follow sessions another client runs (follow.py) for platform=local subscribers;
+    # ``follow: false`` turns it off.
+    follow: bool = True
 
 
 def load_config() -> PluginConfig:
@@ -133,6 +136,7 @@ def load_config() -> PluginConfig:
         markers_platforms=normalize_platforms(markers.get("platforms")),
         tour=str(cfg.get("tour", True)).strip().lower() not in {"false", "off", "no", "0"},
         texts=str(cfg.get("texts", True)).strip().lower() not in {"false", "off", "no", "0"},
+        follow=str(cfg.get("follow", True)).strip().lower() not in {"false", "off", "no", "0"},
     )
 
 

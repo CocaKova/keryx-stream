@@ -11,6 +11,10 @@ Delivery is queued to a single worker thread: hook callbacks (pre/post tool
 especially) run inline on the agent's tool path and must never block on a
 network call. The queue is bounded with drop-oldest, mirroring the hub's own
 overflow policy — a stalled link loses the oldest frames, never the live turn.
+
+Failures are WARNINGs, rate-limited (0.9.0, 2026-11): they used to be DEBUG, and a gateway whose
+forwards never arrived left no trace at the default log level for weeks. The hub owner can also
+follow such sessions itself now (follow.py), but a broken forward should still be visible.
 """
 from __future__ import annotations
 
@@ -22,12 +26,16 @@ import time
 import urllib.error
 import urllib.request
 
+from .ratelog import RateLimitedLog
+
 logger = logging.getLogger("keryx_stream.forwarder")
 
 _QUEUE_MAX = 2048
 _POST_TIMEOUT_S = 5.0
 _STOP = object()
 _TOKEN_RETRY_S = 30.0
+
+_warn = RateLimitedLog(logger, interval_s=60.0)
 
 
 class Forwarder:
@@ -68,8 +76,10 @@ class Forwarder:
                 if item is _STOP:
                     return
                 self._post(*item)
-            except Exception:
-                logger.debug("keryx-stream: forward of %s failed", item, exc_info=True)
+            except Exception as exc:
+                _warn.warning("error", "keryx-stream: forwarding a %s frame to %s failed: %s",
+                              item[2] if isinstance(item, tuple) and len(item) > 2 else "?",
+                              getattr(self, "_url", "?"), type(exc).__name__)
             finally:
                 self._events.task_done()
 
@@ -100,11 +110,15 @@ class Forwarder:
         try:
             with urllib.request.urlopen(request, timeout=_POST_TIMEOUT_S) as resp:
                 if resp.status != 200:
-                    logger.debug("keryx-stream: publish answered HTTP %s", resp.status)
+                    _warn.warning(f"http-{resp.status}", "keryx-stream: the hub at %s answered a "
+                                  "forwarded frame with HTTP %s", self._url, resp.status)
         except urllib.error.HTTPError as exc:
-            logger.debug("keryx-stream: publish refused (HTTP %s)", exc.code)
-        except Exception:
-            logger.debug("keryx-stream: publish unreachable", exc_info=True)
+            _warn.warning(f"http-{exc.code}", "keryx-stream: the hub at %s refused a forwarded frame "
+                          "(HTTP %s%s)", self._url, exc.code,
+                          ": check the bearer token" if exc.code == 401 else "")
+        except Exception as exc:
+            _warn.warning("unreachable", "keryx-stream: the hub at %s is unreachable for forwarded "
+                          "frames (%s: %s)", self._url, type(exc).__name__, exc)
 
     def close(self, timeout: float = 2.0) -> None:
         """Drain and stop the worker (used by tests)."""
