@@ -1415,6 +1415,45 @@ def skill_read(name: str) -> dict[str, Any] | None:
     }
 
 
+_SKILL_FILE_MAX = 512 * 1024
+
+
+def skill_read_file(name: str, rel: str) -> tuple[int, dict[str, Any]]:
+    """One sidecar file of a skill (references/*.md, scripts, templates), read-only.
+
+    Only paths skill_read itself lists are served: resolved inside the skill dir,
+    no dotfiles, no SKILL.md (the detail already carries it), no .bak. Text only;
+    a binary or oversized file comes back as a note, not bytes."""
+    skill_dir = _find_skill_dir(name)
+    if skill_dir is None:
+        return 404, {"error": {"message": f"unknown skill '{name}'"}}
+    rel = (rel or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or any(part in ("", ".", "..") or part.startswith(".") for part in rel.split("/")):
+        return 400, {"error": {"message": "invalid file path"}}
+    if rel in ("SKILL.md", _SKILL_BAK) or rel.endswith("/" + _SKILL_BAK):
+        return 400, {"error": {"message": "invalid file path"}}
+    target = skill_dir / rel
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        return 404, {"error": {"message": f"no file '{rel}' in skill '{skill_dir.name}'"}}
+    if not _is_under(resolved, skill_dir) or not resolved.is_file():
+        return 404, {"error": {"message": f"no file '{rel}' in skill '{skill_dir.name}'"}}
+    size = resolved.stat().st_size
+    out: dict[str, Any] = {"name": skill_dir.name, "path": rel, "bytes": size, "content": None, "note": None}
+    if size > _SKILL_FILE_MAX:
+        out["note"] = "too large to show"
+        return 200, out
+    raw = resolved.read_bytes()
+    if b"\x00" in raw[:8192]:
+        out["note"] = "binary file"
+        return 200, out
+    try:
+        out["content"] = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        out["note"] = "not UTF-8 text"
+    return 200, out
+
 def skill_write(name: str, content: str) -> tuple[int, dict[str, Any]]:
     sm = _skill_manager()
     found = sm._find_skill(name)
@@ -3587,6 +3626,12 @@ def register_panel_routes(router: Any, check_auth) -> list[str]:
             return 404, {"error": {"message": f"unknown skill '{name}'"}}
         return 200, detail
 
+    def _skill_file_get(request, body):
+        name = request.match_info["name"]
+        if _SKILL_NAME_BAD.search(name):
+            return 400, {"error": {"message": "invalid skill name"}}
+        return skill_read_file(name, request.query.get("path", ""))
+
     def _skill_put(request, body):
         name = request.match_info["name"]
         if _SKILL_NAME_BAD.search(name):
@@ -3615,6 +3660,8 @@ def register_panel_routes(router: Any, check_auth) -> list[str]:
         return skill_purge(request.match_info["entry_id"])
 
     router.add_get("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_get))
+    # One sidecar file (?path=references/x.md); {name} never spans a "/", so no clash.
+    router.add_get("/keryx/skills/{name}/file", _make_json_handler(check_auth, _skill_file_get))
     router.add_put("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_put))
     router.add_post("/keryx/skills", _make_json_handler(check_auth, _skill_post))
     router.add_delete("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_delete))

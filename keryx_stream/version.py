@@ -10,7 +10,7 @@ turn the first into the second.
 """
 from __future__ import annotations
 
-__version__ = "0.7.0"
+__version__ = "0.8.1"
 
 # Oldest Hermes whose plugin surface this release relies on: the streaming
 # observer hooks with ``turn_id``/``iteration`` in their payloads
@@ -24,7 +24,8 @@ REQUIRES_HERMES = ">=0.21.3"
 # Always served by server.py itself. "pair" = POST /keryx/pair/claim and device
 # tokens (pairing.py), so `hermes keryx pair` and the app know the Link can pair.
 # "tour" = the Link takes a phone's answers to keryx_tour (tour.py).
-CORE_FEATURES = ("stream", "stream.chat_key", "publish", "toolsets", "pair", "tour")
+# "phone" = the Link takes a phone's answers to the text tools (phone.py).
+CORE_FEATURES = ("stream", "stream.chat_key", "publish", "toolsets", "pair", "tour", "phone")
 
 
 def features(*, panel_features=(), proxy: bool = False, probe=None,

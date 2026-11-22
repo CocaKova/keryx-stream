@@ -130,3 +130,48 @@ def test_create_and_hostile_names(roots):
         ks.skill_create({"name": "a/b", "content": _skill_md("ab")})
     with pytest.raises(ValueError):
         ks.skill_create({"name": "no-content"})
+
+
+def test_read_file_serves_a_listed_sidecar(roots):
+    """The Skill Forge sheet opens sidecar files (references/*.md) — an agent
+    edit that lands there was invisible when only SKILL.md could be read."""
+    local, _ = roots
+    skill_dir = _seed(local, "doc-skill", category="writing")
+    (skill_dir / "references").mkdir()
+    (skill_dir / "references" / "notes.md").write_text("## Measured\n\nfacts", encoding="utf-8")
+
+    listed = ks.skill_read("doc-skill")["files"]
+    assert listed == ["references/notes.md"]
+    code, body = ks.skill_read_file("doc-skill", listed[0])
+    assert code == 200
+    assert body["content"] == "## Measured\n\nfacts"
+    assert body["path"] == "references/notes.md"
+    assert body["note"] is None
+
+
+def test_read_file_refuses_escapes_and_hidden(roots, tmp_path):
+    local, _ = roots
+    skill_dir = _seed(local, "safe-skill")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+    (skill_dir / ".env").write_text("KEY=1", encoding="utf-8")
+    (skill_dir / "link.md").symlink_to(tmp_path / "secret.txt")
+
+    for bad in ("../../secret.txt", "/etc/passwd", ".env", "SKILL.md", "a/../SKILL.md", ""):
+        code, _ = ks.skill_read_file("safe-skill", bad)
+        assert code == 400, bad
+    code, _ = ks.skill_read_file("safe-skill", "link.md")
+    assert code == 404  # resolves outside the skill dir
+    code, _ = ks.skill_read_file("safe-skill", "missing.md")
+    assert code == 404
+    code, _ = ks.skill_read_file("no-such-skill", "x.md")
+    assert code == 404
+
+
+def test_read_file_binary_is_a_note_not_bytes(roots):
+    local, _ = roots
+    skill_dir = _seed(local, "bin-skill")
+    (skill_dir / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00junk")
+    code, body = ks.skill_read_file("bin-skill", "logo.png")
+    assert code == 200
+    assert body["content"] is None
+    assert body["note"] == "binary file"

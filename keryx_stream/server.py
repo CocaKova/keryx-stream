@@ -13,6 +13,8 @@ is fully decoupled. Routes:
        from ``hermes keryx pair`` for a device token (pairing.py).
   POST /keryx/tour/respond                      — the phone's answer to a
        ``keryx_tour`` call (tour.py).
+  POST /keryx/phone/respond, GET /keryx/phone/wait — the same pair for the text
+       tools (phone.py).
   GET  /keryx/tour/wait?session_id=&call_id=    — the tool's long poll for that
        answer. Master key only.
   GET  /keryx/toolsets?platform=<p>             — toolset view for the platform.
@@ -41,7 +43,7 @@ import hmac
 import json
 import logging
 
-from . import pairing, tour
+from . import pairing, phone, tour
 from . import toolsets as toolsets_mod
 from . import update_channel as update_channel_mod
 from .hub import drain_coalesced, hub
@@ -301,7 +303,7 @@ def build_app(config) -> object:
             pairing.claim, body.get("code"), body.get("name"), request.remote or "")
         return web.json_response(result.body, status=result.status, headers=no_store)
 
-    async def handle_tour_respond(request: web.Request) -> web.Response:
+    async def handle_tour_respond(request: web.Request, cap: int = tour.ANSWER_MAX_BYTES) -> web.Response:
         # The phone's answer to a keryx_tour call (tour.py): what its tour engine did with
         # the action it saw on tool.start. Any paired phone, or the master key.
         auth_err = check_auth(request)
@@ -309,12 +311,12 @@ def build_app(config) -> object:
             return auth_err
         # One read returns whatever chunk has arrived, so read up to the cap and one byte over.
         raw = bytearray()
-        while len(raw) <= tour.ANSWER_MAX_BYTES:
-            chunk = await request.content.read(tour.ANSWER_MAX_BYTES + 1 - len(raw))
+        while len(raw) <= cap:
+            chunk = await request.content.read(cap + 1 - len(raw))
             if not chunk:
                 break
             raw += chunk
-        if len(raw) > tour.ANSWER_MAX_BYTES:
+        if len(raw) > cap:
             return web.json_response({"error": {"message": "answer too large"}}, status=413)
         try:
             body = json.loads(bytes(raw).decode("utf-8"))
@@ -355,6 +357,13 @@ def build_app(config) -> object:
     app.router.add_post("/keryx/pair/claim", handle_pair_claim)
     app.router.add_post("/keryx/tour/respond", handle_tour_respond)
     app.router.add_get("/keryx/tour/wait", handle_tour_wait)
+    # The text tools' road (phone.py): the same mailbox, so the same handlers.
+    # A text read may carry a few small photos (phone.PHOTOS_MAX), so its answers get more room.
+    async def handle_phone_respond(request: web.Request) -> web.Response:
+        return await handle_tour_respond(request, cap=phone.ANSWER_MAX_BYTES)
+
+    app.router.add_post("/keryx/phone/respond", handle_phone_respond)
+    app.router.add_get("/keryx/phone/wait", handle_tour_wait)
     app.router.add_get("/keryx/toolsets", handle_toolsets_get)
     app.router.add_put("/keryx/toolsets/{name}", handle_toolset_put)
     app.router.add_get("/keryx/update/channel", handle_update_channel_get)
