@@ -128,7 +128,7 @@ async def test_follower_replays_streams_and_detaches():
         key = manager.attach(SID, "")
         await _collect(manager, frames)
         events = [(e, t) for _, _, e, t in frames]
-        assert events[0] == ("start", None)
+        assert events[0] == ("start", "follow")
         assert ("reasoning", "think ") in events
         text = "".join(t for e, t in events if e == "delta")
         assert text == "HelloDone."                     # replay + live, the duplicate dropped once
@@ -252,7 +252,7 @@ async def test_replay_skips_a_finished_turn():
     try:
         manager.attach(SID)
         await _collect(manager, frames)
-        assert [(e, t) for _, _, e, t in frames] == [("start", None), ("delta", "new"), ("stop", "new")]
+        assert [(e, t) for _, _, e, t in frames] == [("start", "follow"), ("delta", "new"), ("stop", "new")]
     finally:
         await manager.close()
         await server.close()
@@ -262,7 +262,7 @@ async def test_replay_skips_a_finished_turn():
 
 def test_translator_joins_mid_turn_with_a_start():
     t = EventTranslator()
-    assert t.feed("message.delta", {"text": "x"}) == [("start", None), ("delta", "x")]
+    assert t.feed("message.delta", {"text": "x"}) == [("start", "follow"), ("delta", "x")]
 
 
 def test_translator_interim_dedupes_streamed_text():

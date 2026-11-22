@@ -127,6 +127,13 @@ async def _default_dial(profile: str) -> tuple[str, list[str]] | None:
 
 # --- translation: gateway events -> hub frames -------------------------------------------------
 
+#: The ``start`` frame's text when a follower opens a turn. A follower replays the turn from its
+#: ``message.start`` each time it attaches, so a client that sees this marker starts the turn's
+#: live view over instead of appending to it. The hooks' own ``start`` (one per API call) carries
+#: no text and must not reset anything.
+START_MARKER = "follow"
+
+
 def _squash(text: str) -> str:
     return " ".join(str(text or "").split())
 
@@ -150,12 +157,12 @@ class EventTranslator:
         if event_type == "message.start":
             if not self.started:
                 self.started = True
-                out.append(("start", None))
+                out.append(("start", START_MARKER))
             return out
         if not self.started:
             # Joined mid-turn with no replayable message.start: still a turn in flight.
             self.started = True
-            out.append(("start", None))
+            out.append(("start", START_MARKER))
         if event_type == "message.delta":
             text = p.get("text")
             if text is None:

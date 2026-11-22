@@ -278,7 +278,8 @@ then watch the turn itself, the way a second Hermes window does: subscribe with
 other than the hub's own). The plugin mints a local attach ticket (as `hermes gateway attach` does, never
 starting a gateway), waits on `session.active_list` until that session has a turn in flight, joins it as
 an extra viewer (`session.resume`), replays the turn so far (`session.events.since`) and streams the
-rest as the usual frames. It leaves with `session.detach` when the turn ends and stops watching shortly
+rest as the usual frames; its `start` frame carries the text `follow`, telling a client to start that
+turn's live view over (a re-attach replays the turn from its beginning). It leaves with `session.detach` when the turn ends and stops watching shortly
 after the last subscriber hangs up. It is read-only: it never submits, steers, interrupts or answers an
 approval. Frames from the plugin's own hooks win: while those arrive for a session, the follower stays
 quiet. `follow: false` in the `keryx_stream` block turns it off; `/keryx/health` lists `stream.follow`
