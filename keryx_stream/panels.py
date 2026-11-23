@@ -112,9 +112,11 @@ def _effort_levels_for(provider: str, model: str) -> list[str] | None:
         elif p in ("kimi-coding", "kimi", "moonshot"):
             levels = _re.kimi_supported_efforts(m)
         elif p == "copilot":
-            from hermes_cli.models import github_model_reasoning_efforts
+            # Gone in Hermes v0.23.3; looked up by name so the plugin still loads there.
+            import importlib
 
-            levels = github_model_reasoning_efforts(m) or None
+            gh_efforts = getattr(importlib.import_module("hermes_cli.models"), "github_model_reasoning_efforts", None)
+            levels = (gh_efforts(m) or None) if gh_efforts else None
         elif p == "zai":
             if any(t in m for t in ("glm-5.3", "glm-5-3", "glm-5p3")):
                 levels = _re.GLM53_EFFORTS
@@ -149,9 +151,9 @@ def _session_route(session_id: str) -> dict[str, Any]:
     if not sid:
         return {}
     try:
-        from hermes_state import SessionDB
+        from . import storage
 
-        row = SessionDB().get_session(sid)
+        row = storage.get_session_row(sid)
     except Exception:
         logger.debug("session route lookup failed for %s", sid, exc_info=True)
         return {}
@@ -743,9 +745,9 @@ def _worker_session_title(title: str) -> str:
     capped exactly as ``_kanban_task_title`` does (room kept for a `` #N`` suffix)."""
     title = " ".join((title or "").split())
     try:
-        from hermes_state import SessionDB
+        from . import storage
 
-        cap = int(SessionDB.MAX_TITLE_LENGTH) - 4
+        cap = storage.max_title_length() - 4
     except Exception:
         cap = 96
     if len(title) > cap:
@@ -1687,9 +1689,9 @@ def skill_purge(entry_id: str) -> tuple[int, dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Session prune (Keryx 1.8) — thin wrapper over hermes_state's new bulk
-# pruner, mirroring the dashboard's POST /api/sessions/prune body/response
-# byte-for-byte where it matters (the dashboard server is disabled on this
+# Session prune (Keryx 1.8) — thin wrapper over Hermes' bulk pruner (the
+# storage interface since v0.23.3, hermes_state before), mirroring the
+# dashboard's POST /api/sessions/prune body/response byte-for-byte where it matters (the dashboard server is disabled on this
 # box, so this is the phone's only door). Only ENDED sessions are ever
 # touched — that guarantee lives upstream in _prune_filter_where.
 # ---------------------------------------------------------------------------
@@ -1753,9 +1755,11 @@ def sessions_prune(
     )
     own_db = db is None
     if own_db:
-        from hermes_state import SessionDB
+        from . import storage
 
-        db = SessionDB()
+        if storage.has_store():
+            return _sessions_prune_store(body, effective_older, filters)
+        db = storage.legacy_db()
     try:
         if body.get("dry_run"):
             rows = db.list_prune_candidates(**filters)
@@ -1788,6 +1792,51 @@ def sessions_prune(
     finally:
         if own_db:
             db.close()
+
+
+def _sessions_prune_store(
+    body: dict[str, Any], older: float | None, filters: dict[str, Any], sessions_dir: Path | None = None
+) -> dict[str, Any]:
+    """sessions_prune on Hermes v0.23.3+'s storage interface, as the dashboard's own prune does
+    it (hermes_cli/web_routers/sessions.py): the same whole-lineage selection for the preview and
+    the delete, sessions with a live writer left alone, then Hermes' after-prune cleanup."""
+    from . import storage
+
+    filters = dict(filters)
+    filters.pop("older_than_days", None)
+    source = filters.pop("source", None)
+    criteria = storage.prune_criteria(**filters)
+    with storage.open_store() as store:
+        skipped_open = store.maintenance.count_open_prune_matches(older, source, criteria=criteria)
+        if body.get("dry_run"):
+            rows = store.maintenance.list_prune_candidates(older, source, criteria=criteria, whole_lineages=True)
+            return {
+                "ok": True,
+                "removed": 0,
+                "matched": len(rows),
+                "skipped_open": skipped_open,
+                # Rows come ordered by last activity now, so take the start range explicitly.
+                "oldest_started_at": min(r.started_at for r in rows) if rows else None,
+                "newest_started_at": max(r.started_at for r in rows) if rows else None,
+                "sessions": [
+                    {
+                        "id": r.session_id,
+                        "source": r.source,
+                        "title": r.title,
+                        "model": r.model,
+                        "started_at": r.started_at,
+                        "message_count": r.message_count,
+                    }
+                    for r in rows[:_PRUNE_SAMPLE_CAP]
+                ],
+            }
+        if sessions_dir is None:
+            candidate = store.scope.profile_dir / "sessions"
+            sessions_dir = candidate if candidate.exists() else None
+        outcome = store.maintenance.prune_sessions(
+            older, source, criteria=criteria, exclude_active_write_guards=True, media_root=storage.media_root())
+        storage.after_sessions_removed(store, outcome.deleted_ids, sessions_dir)
+        return {"ok": True, "removed": outcome.count, "skipped_open": skipped_open}
 
 
 # ---------------------------------------------------------------------------

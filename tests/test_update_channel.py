@@ -293,8 +293,12 @@ def test_every_name_it_needs_exists_in_the_hermes_tree():
     test_hermes_compat, which can't see `utils` or the private channel helpers)."""
     missing = []
     for rel, names in NEEDED.items():
-        tree = ast.parse((HERMES_ROOT / rel).read_text(encoding="utf-8"))
+        path = HERMES_ROOT / rel
+        if not path.is_file():  # a module that became a package (utils.py -> utils/__init__.py)
+            path = HERMES_ROOT / rel[:-3] / "__init__.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         defined = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        defined |= {a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom) for a in n.names}
         defined |= {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
                     if isinstance(t, ast.Name)}
         missing += [f"{rel}:{name}" for name in names - defined]

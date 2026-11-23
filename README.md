@@ -49,8 +49,8 @@ ignored.
 Keryx's Missions, Runs and Hub reach Hermes's own API server through the Link (see
 [One URL for the app](#one-url-for-the-app)), and a fresh Hermes doesn't run it. Turn it on in
 `~/.hermes/.env` with `API_SERVER_ENABLED=true` and an `API_SERVER_KEY`, then restart the gateway.
-`hermes keryx pair` warns when it isn't answering. `hermes plugins list` shows its status, and after a Hermes update `hermes plugins compat`
-reports any import this plugin uses that the update retired.
+`hermes keryx pair` warns when it isn't answering. `hermes plugins list` shows its status, and after a Hermes update `hermes plugins doctor keryx_stream`
+checks it against the new release (`hermes plugins compat` before v0.23.3).
 
 Then pair the app: run `hermes keryx pair` and scan the code in Keryx (see [Pair a phone](#pair-a-phone)).
 To set it up by hand instead: Settings → **Hermes Link**, Gateway URL `http://<host>:8646`, your key,
