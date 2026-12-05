@@ -1338,6 +1338,17 @@ def _skill_manager():
     return sm
 
 
+def _skills_root(sm) -> Path:
+    """The skills directory. Older Hermes exposed it as skill_manager_tool.SKILLS_DIR;
+    v0.23.x dropped that constant, so fall back to hermes_constants.get_skills_dir()."""
+    root = getattr(sm, "SKILLS_DIR", None)
+    if root is not None:
+        return Path(root)
+    from hermes_constants import get_skills_dir
+
+    return get_skills_dir()
+
+
 def _is_under(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -1408,8 +1419,8 @@ def skill_read(name: str) -> dict[str, Any] | None:
     except OSError:
         return None
     category = None
-    if _is_under(skill_dir, sm.SKILLS_DIR):
-        rel = skill_dir.resolve().relative_to(sm.SKILLS_DIR.resolve())
+    if _is_under(skill_dir, _skills_root(sm)):
+        rel = skill_dir.resolve().relative_to(_skills_root(sm).resolve())
         if len(rel.parts) > 1:
             category = rel.parts[0]
         readonly = False
@@ -1478,7 +1489,7 @@ def skill_write(name: str, content: str) -> tuple[int, dict[str, Any]]:
     if not found:
         return 404, {"error": {"message": f"unknown skill '{name}'"}}
     skill_dir: Path = found["path"]
-    if not _is_under(skill_dir, sm.SKILLS_DIR):
+    if not _is_under(skill_dir, _skills_root(sm)):
         return 403, {
             "error": {"message": "skill lives in a read-only external directory"}
         }
@@ -1583,12 +1594,12 @@ def skill_delete(name: str) -> tuple[int, dict[str, Any]]:
     if skill_dir is None:
         return 404, {"error": {"message": f"unknown skill '{name}'"}}
     # Same refusal as skill_write: external dirs are read-only to the phone.
-    if not _is_under(skill_dir, sm.SKILLS_DIR):
+    if not _is_under(skill_dir, _skills_root(sm)):
         return 403, {
             "error": {"message": "skill lives in a read-only external directory"}
         }
     origin = skill_dir.resolve()
-    skills_root = sm.SKILLS_DIR.resolve()
+    skills_root = _skills_root(sm).resolve()
     if origin == skills_root:
         return 400, {"error": {"message": "refusing to delete the skills root"}}
 
@@ -1654,7 +1665,7 @@ def skill_restore(entry_id: str) -> tuple[int, dict[str, Any]]:
     if not str(origin) or not origin.is_absolute():
         return 400, {"error": {"message": "trash entry has no usable origin path"}}
     sm = _skill_manager()
-    if not _is_under(origin, sm.SKILLS_DIR):
+    if not _is_under(origin, _skills_root(sm)):
         return 403, {
             "error": {"message": "trash entry points outside the skills directory"}
         }
