@@ -305,7 +305,8 @@ def read_result(answer: dict) -> str | dict:
 
 
 def _bridge_read(args: dict) -> str | dict | None:
-    from .rcs import BridgeError, bridge as rcs
+    from .rcs import BridgeError
+    from .rcs import bridge as rcs
     if not rcs.configured() or not rcs.reads_on():
         return None
     try:

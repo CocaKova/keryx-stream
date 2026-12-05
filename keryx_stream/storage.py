@@ -12,8 +12,9 @@ tests/test_hermes_compat.py checks plain ``from`` imports against a single Herme
 from __future__ import annotations
 
 import importlib
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 
 def _mod(name: str) -> Any | None:

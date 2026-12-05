@@ -145,7 +145,7 @@ class RcsBridge:
         except BridgeError as e:
             return {"available": False, "connected": False, "reads": self.reads_on(), "error": str(e)}
         logins = who.get("logins") or []
-        live = [l for l in logins if str((l.get("state") or {}).get("state_event") or "").upper() == "CONNECTED"]
+        live = [lg for lg in logins if str((lg.get("state") or {}).get("state_event") or "").upper() == "CONNECTED"]
         pick = (live or logins or [None])[0]
         out = {"available": True, "connected": bool(live), "reads": self.reads_on()}
         if pick:
@@ -236,7 +236,7 @@ class RcsBridge:
         self._accept_invites()
         ids = (self._mx("/joined_rooms").get("joined_rooms") or [])[:MAX_ROOMS]
         with ThreadPoolExecutor(max_workers=8) as pool:
-            infos = dict(zip(ids, pool.map(self._room_info, ids)))
+            infos = dict(zip(ids, pool.map(self._room_info, ids), strict=True))
         rooms = {rid: info for rid, info in infos.items() if info}
         with self._lock:
             self._rooms, self._rooms_at = rooms, time.monotonic()
@@ -360,7 +360,7 @@ class RcsBridge:
         events.sort(key=lambda t: t[2].get("origin_server_ts") or 0, reverse=True)
 
         msgs, hidden = [], 0
-        for rid, info, ev in events:
+        for _rid, info, ev in events:
             c = ev.get("content") or {}
             body = str(c.get("body") or "")
             mtype = c.get("msgtype") or ""
@@ -469,6 +469,7 @@ bridge = RcsBridge()
 
 def register_routes(router, check_auth) -> None:
     import asyncio
+
     from aiohttp import web
 
     no_store = {"Cache-Control": "no-store"}
@@ -553,7 +554,7 @@ def register_routes(router, check_auth) -> None:
         to = str((b or {}).get("to") or "")
         text = str((b or {}).get("body") or "").strip()
         if not sid or not to or not text or len(text) > phone.BODY_MAX:
-            return fail("session_id, to and a body (at most %d characters) are required" % phone.BODY_MAX, 400)
+            return fail(f"session_id, to and a body (at most {phone.BODY_MAX} characters) are required", 400)
         done = phone.earlier_send(sid, cid)
         if done is not None:
             # A retry of a card already handed over: never send twice. Still going → unconfirmed.

@@ -51,13 +51,13 @@ from .frames import (
 )
 from .hub import hub
 from .markers import DEFAULT_PLATFORMS, normalize_platforms, register_sections
+from .phone import note_call as note_phone_call
+from .phone import register_tools as register_phone_tools
 from .probe import config_hints, probe
 from .routing import SessionRoutes
 from .tour import TOOL_NAME as TOUR_TOOL
 from .tour import note_call as note_tour_call
 from .tour import register_tool as register_tour
-from .phone import note_call as note_phone_call
-from .phone import register_tools as register_phone_tools
 from .turns import TurnTracker
 
 logger = logging.getLogger("keryx_stream")

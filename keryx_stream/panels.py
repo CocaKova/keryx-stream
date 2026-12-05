@@ -30,14 +30,11 @@ logger = logging.getLogger("keryx_stream.panels")
 from .thinking import (  # noqa: E402
     GLM53_LOCAL_EFFORTS,  # noqa: F401 — re-exported for callers of the 0.3 names
     GLM53_LOCAL_OVERRIDES,  # noqa: F401
-    LOCAL_TEMPLATE_EFFORTS,
     LOCAL_TEMPLATE_OVERRIDES,  # noqa: F401
 )
 from .thinking import is_dsv41 as _is_dsv41  # noqa: E402,F401
 from .thinking import is_glm53 as _is_glm53  # noqa: E402,F401
 from .thinking import is_mistral_native as _is_mistral_native  # noqa: E402
-from .thinking import local_template_family as _local_template_family  # noqa: E402
-from .thinking import local_wire_effort as _local_wire_effort  # noqa: E402
 from .thinking import local_ladder as _local_ladder  # noqa: E402
 from .thinking import wire_effort as _wire_effort  # noqa: E402
 
