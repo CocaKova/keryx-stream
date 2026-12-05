@@ -94,8 +94,10 @@ async def test_health_reports_derived_features_hints_and_floor():
         body = await (await client.get("/keryx/health")).json()
         assert body["requires_hermes"] == REQUIRES_HERMES
         # update_channel is derived too: present exactly when this Hermes has channel records.
-        from keryx_stream import update_channel
+        from keryx_stream import follow, update_channel
         expected = list(CORE_FEATURES) + (["update_channel"] if update_channel.supported() else [])
+        # stream.follow likewise: present exactly when this Hermes has the attach helpers (0.9.0).
+        expected += ["stream.follow"] if follow.supported() else []
         assert body["features"] == expected
         assert isinstance(body["hints"], list)
         # Something feeds a status frame through the publish route (a forward-mode

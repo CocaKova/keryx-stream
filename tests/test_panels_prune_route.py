@@ -19,6 +19,9 @@ if str(HERMES_ROOT) not in sys.path:
     sys.path.insert(0, str(HERMES_ROOT))
 
 hs = pytest.importorskip("hermes_state")
+if (HERMES_ROOT / "persistence_assembly.py").is_file():
+    # v0.23.3+: SessionDB is a stand-in and the prune runs on the store (tests/test_storage_store.py).
+    pytest.skip("old SessionDB API: Hermes before v0.23.3 only", allow_module_level=True)
 
 from keryx_stream import panels as ks  # noqa: E402
 

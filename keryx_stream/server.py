@@ -6,6 +6,9 @@ is fully decoupled. Routes:
 
   GET  /keryx/stream?platform=<p>&chat_id=<id>  — transient SSE of one turn's
        token deltas (event: delta / segment / reasoning / stop / ping).
+       ``platform=local`` (+ optional ``profile=<name>``) also starts a read-only
+       follower on the gateway's own socket for that stored session (follow.py,
+       0.9.0), so a turn run by another client streams here too.
   POST /keryx/publish                           — bearer-authed ingest for
        non-hub processes (forward mode): same frames the hooks emit, published
        into this process's hub. Master key only.
@@ -13,6 +16,8 @@ is fully decoupled. Routes:
        from ``hermes keryx pair`` for a device token (pairing.py).
   POST /keryx/tour/respond                      — the phone's answer to a
        ``keryx_tour`` call (tour.py).
+  POST /keryx/phone/respond, GET /keryx/phone/wait — the same pair for the text
+       tools (phone.py).
   GET  /keryx/tour/wait?session_id=&call_id=    — the tool's long poll for that
        answer. Master key only.
   GET  /keryx/toolsets?platform=<p>             — toolset view for the platform.
@@ -41,7 +46,8 @@ import hmac
 import json
 import logging
 
-from . import pairing, tour
+from . import follow as follow_mod
+from . import pairing, phone, tour
 from . import toolsets as toolsets_mod
 from . import update_channel as update_channel_mod
 from .hub import drain_coalesced, hub
@@ -78,6 +84,26 @@ def build_app(config) -> object:
 
     devices = DeviceTokens()
 
+    # Read-only followers for sessions another client runs (follow.py). Their frames go through
+    # the same hub, marked so the hub can tell them from the plugin's own hook frames.
+    def _follow_publish(platform, chat_id, event, text):
+        probe.note_event(event, text)
+        hub.publish_threadsafe(platform, chat_id, event, text, origin="follow")
+
+    follow_on = bool(getattr(config, "follow", True))
+    follows = follow_mod.FollowManager(
+        publish=_follow_publish,
+        native_recent=lambda platform, chat_id: hub.native_recent(
+            platform, chat_id, within=follow_mod.NATIVE_WINDOW_S))
+    follow_ok: list[bool] = []  # memo of follow_mod.supported() (an import probe)
+
+    def _can_follow() -> bool:
+        if not follow_on:
+            return False
+        if not follow_ok:
+            follow_ok.append(follow_mod.supported())
+        return follow_ok[0]
+
     def check_auth(request: web.Request, master_only: bool = False) -> web.Response | None:
         if not config.token:
             # A token that appeared after startup (.env edited, secret source
@@ -104,7 +130,8 @@ def build_app(config) -> object:
         update_channel_ok = await asyncio.to_thread(update_channel_mod.supported)
         feats = await asyncio.to_thread(
             features, panel_features=request.app[_PANELS_KEY],
-            proxy=bool(config.upstream_url), probe=probe, update_channel=update_channel_ok)
+            proxy=bool(config.upstream_url), probe=probe, update_channel=update_channel_ok,
+            follow=await asyncio.to_thread(_can_follow))
         hints = await asyncio.to_thread(probe.hints)
         return web.json_response({
             "ok": True, "plugin": "keryx-stream", "version": __version__,
@@ -133,6 +160,9 @@ def build_app(config) -> object:
         )
         await resp.prepare(request)
         sub = hub.subscribe(platform, chat_id)
+        followed = None
+        if str(platform).strip().lower() == follow_mod.FOLLOW_PLATFORM and await asyncio.to_thread(_can_follow):
+            followed = follows.attach(chat_id, request.query.get("profile", "").strip())
         try:
             while True:
                 try:
@@ -152,6 +182,8 @@ def build_app(config) -> object:
             pass
         finally:
             hub.unsubscribe(platform, chat_id, sub)
+            if followed is not None:
+                follows.detach(followed)
         try:
             await resp.write_eof()
         except Exception:
@@ -301,7 +333,7 @@ def build_app(config) -> object:
             pairing.claim, body.get("code"), body.get("name"), request.remote or "")
         return web.json_response(result.body, status=result.status, headers=no_store)
 
-    async def handle_tour_respond(request: web.Request) -> web.Response:
+    async def handle_tour_respond(request: web.Request, cap: int = tour.ANSWER_MAX_BYTES) -> web.Response:
         # The phone's answer to a keryx_tour call (tour.py): what its tour engine did with
         # the action it saw on tool.start. Any paired phone, or the master key.
         auth_err = check_auth(request)
@@ -309,12 +341,12 @@ def build_app(config) -> object:
             return auth_err
         # One read returns whatever chunk has arrived, so read up to the cap and one byte over.
         raw = bytearray()
-        while len(raw) <= tour.ANSWER_MAX_BYTES:
-            chunk = await request.content.read(tour.ANSWER_MAX_BYTES + 1 - len(raw))
+        while len(raw) <= cap:
+            chunk = await request.content.read(cap + 1 - len(raw))
             if not chunk:
                 break
             raw += chunk
-        if len(raw) > tour.ANSWER_MAX_BYTES:
+        if len(raw) > cap:
             return web.json_response({"error": {"message": "answer too large"}}, status=413)
         try:
             body = json.loads(bytes(raw).decode("utf-8"))
@@ -349,16 +381,33 @@ def build_app(config) -> object:
 
     app = web.Application(middlewares=[make_scope_middleware()])
     app[_PANELS_KEY] = []
+
+    async def _close_follows(_app):
+        await follows.close()
+
+    app.on_cleanup.append(_close_follows)
     app.router.add_get("/keryx/health", handle_health)
     app.router.add_get("/keryx/stream", handle_stream)
     app.router.add_post("/keryx/publish", handle_publish)
     app.router.add_post("/keryx/pair/claim", handle_pair_claim)
     app.router.add_post("/keryx/tour/respond", handle_tour_respond)
     app.router.add_get("/keryx/tour/wait", handle_tour_wait)
+    # The text tools' road (phone.py): the same mailbox, so the same handlers.
+    # A text read may carry a few small photos (phone.PHOTOS_MAX), so its answers get more room.
+    async def handle_phone_respond(request: web.Request) -> web.Response:
+        return await handle_tour_respond(request, cap=phone.ANSWER_MAX_BYTES)
+
+    app.router.add_post("/keryx/phone/respond", handle_phone_respond)
+    app.router.add_get("/keryx/phone/wait", handle_tour_wait)
     app.router.add_get("/keryx/toolsets", handle_toolsets_get)
     app.router.add_put("/keryx/toolsets/{name}", handle_toolset_put)
     app.router.add_get("/keryx/update/channel", handle_update_channel_get)
     app.router.add_put("/keryx/update/channel", handle_update_channel_put)
+    try:
+        from .rcs import register_routes as register_rcs_routes
+        register_rcs_routes(app.router, check_auth)
+    except Exception:
+        logger.warning("keryx-stream: RCS bridge routes unavailable", exc_info=True)
     if config.panels:
         # The panels lean on Hermes internals; the stream must not go down with
         # them if a Hermes release moves something they import.

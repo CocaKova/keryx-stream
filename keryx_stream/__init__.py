@@ -51,6 +51,8 @@ from .frames import (
 )
 from .hub import hub
 from .markers import DEFAULT_PLATFORMS, normalize_platforms, register_sections
+from .phone import note_call as note_phone_call
+from .phone import register_tools as register_phone_tools
 from .probe import config_hints, probe
 from .routing import SessionRoutes
 from .tour import TOOL_NAME as TOUR_TOOL
@@ -89,6 +91,12 @@ class PluginConfig:
     markers_platforms: frozenset = field(default_factory=lambda: frozenset(DEFAULT_PLATFORMS))
     # Offer keryx_tour (tour.py) to Keryx's sessions; ``tour: false`` turns it off.
     tour: bool = True
+    # Offer the text-message tools (phone.py) to Keryx's sessions; ``texts: false`` turns them
+    # off here. The phone has its own switches too, off until the user turns them on.
+    texts: bool = True
+    # Follow sessions another client runs (follow.py) for platform=local subscribers;
+    # ``follow: false`` turns it off.
+    follow: bool = True
 
 
 def load_config() -> PluginConfig:
@@ -127,6 +135,8 @@ def load_config() -> PluginConfig:
         markers=str(markers.get("enabled", True)).strip().lower() not in {"false", "off", "no", "0"},
         markers_platforms=normalize_platforms(markers.get("platforms")),
         tour=str(cfg.get("tour", True)).strip().lower() not in {"false", "off", "no", "0"},
+        texts=str(cfg.get("texts", True)).strip().lower() not in {"false", "off", "no", "0"},
+        follow=str(cfg.get("follow", True)).strip().lower() not in {"false", "off", "no", "0"},
     )
 
 
@@ -264,6 +274,7 @@ def _make_hook_callbacks(config: PluginConfig, publish: Callable[..., None],
                     turn_id="", surface=None, **_):
         # Before anything that can return early: a Keryx session is tui, not a chat surface.
         note_tour_call(tool_name, tool_call_id)
+        note_phone_call(tool_name, tool_call_id)
         sid = learn(surface, session_id)
         if not sid:
             return None
@@ -576,6 +587,10 @@ def register(ctx) -> None:
     if config.tour:
         if register_tour(ctx, _link_base(config), lambda: _master_token(config)):
             probe.registered(f"tool:{TOUR_TOOL}")
+
+    if config.texts:
+        for name in register_phone_tools(ctx, _link_base(config), lambda: _master_token(config)):
+            probe.registered(f"tool:{name}")
 
     _log_hints(forwarding=loop is None)
 

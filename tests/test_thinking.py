@@ -97,3 +97,31 @@ def test_middleware_through_hermes_request_chain(monkeypatch):
     assert result.payload["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "low"
     assert result.payload["reasoning_effort"] == "low"
     assert result.trace == [{"source": "keryx-stream", "reason": "thinking chat_template_kwargs"}]
+
+
+# --- hy4 (2026-11-22): the vLLM hy_v4 template takes no_think / high / max, nothing else.
+def test_hy4_effort_words_map_to_its_rungs():
+    from keryx_stream.thinking import map_request
+    for asked, wire in (("low", "high"), ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max")):
+        out = map_request({"model": "hy4-flash", "reasoning_effort": asked}, "hy4-flash")
+        assert out["reasoning_effort"] == wire, asked
+        assert out["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == wire
+
+
+def test_hy4_off_is_no_think_in_template_kwargs_only():
+    from keryx_stream.thinking import map_request
+    out = map_request({"model": "hy4-flash", "reasoning_effort": "none"}, "hy4-flash")
+    assert "reasoning_effort" not in out
+    assert out["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "no_think"
+
+
+def test_hy4_ladder_is_off_high_max():
+    from keryx_stream.thinking import LOCAL_TEMPLATE_EFFORTS, local_template_family
+    assert local_template_family("hy4-flash") == "hy4"
+    assert ["none", *LOCAL_TEMPLATE_EFFORTS["hy4"]] == ["none", "high", "max"]
+
+
+def test_dsv41_unchanged_by_hy4_family():
+    from keryx_stream.thinking import map_request
+    out = map_request({"model": "DeepSeek-V4.1-Flash-1017-TF", "reasoning_effort": "xhigh"}, "DeepSeek-V4.1-Flash-1017-TF")
+    assert out["reasoning_effort"] == "xhigh"

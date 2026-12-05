@@ -27,12 +27,12 @@ def _skill_md(name: str, body: str = "Do the thing.") -> str:
 
 
 @pytest.fixture()
-def roots(tmp_path, monkeypatch):
-    local = tmp_path / "skills"
+def roots(tmp_path, monkeypatch, _pairing_home):
+    local = _pairing_home / "skills"  # = get_skills_dir() under the temp HERMES_HOME
     external = tmp_path / "external"
     local.mkdir()
     external.mkdir()
-    monkeypatch.setattr(sm, "SKILLS_DIR", local)
+    monkeypatch.setattr(sm, "SKILLS_DIR", local, raising=False)  # Hermes 0.23 dropped it; panels falls back
     monkeypatch.setattr(skill_utils, "get_all_skills_dirs", lambda: [local, external])
     return local, external
 

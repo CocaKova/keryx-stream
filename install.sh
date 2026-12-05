@@ -73,4 +73,4 @@ echo "  4. curl -s localhost:8646/keryx/health     # version + feature list"
 echo "  5. hermes keryx pair                       # scan the code in Keryx to connect the phone"
 echo
 echo "Needs a hermes-agent with the shipped stream observer hooks (on_stream_start/"
-echo "delta/end). After a Hermes update, \`hermes plugins compat\` reports retired imports."
+echo "delta/end). After a Hermes update, \`hermes plugins doctor keryx_stream\` checks it (\`hermes plugins compat\` before v0.23.3)."

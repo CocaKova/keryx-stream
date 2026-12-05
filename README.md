@@ -49,8 +49,8 @@ ignored.
 Keryx's Missions, Runs and Hub reach Hermes's own API server through the Link (see
 [One URL for the app](#one-url-for-the-app)), and a fresh Hermes doesn't run it. Turn it on in
 `~/.hermes/.env` with `API_SERVER_ENABLED=true` and an `API_SERVER_KEY`, then restart the gateway.
-`hermes keryx pair` warns when it isn't answering. `hermes plugins list` shows its status, and after a Hermes update `hermes plugins compat`
-reports any import this plugin uses that the update retired.
+`hermes keryx pair` warns when it isn't answering. `hermes plugins list` shows its status, and after a Hermes update `hermes plugins doctor keryx_stream`
+checks it against the new release (`hermes plugins compat` before v0.23.3).
 
 Then pair the app: run `hermes keryx pair` and scan the code in Keryx (see [Pair a phone](#pair-a-phone)).
 To set it up by hand instead: Settings → **Hermes Link**, Gateway URL `http://<host>:8646`, your key,
@@ -269,6 +269,22 @@ keryx_stream:
 The same bearer token authenticates the subscriber's `GET /keryx/stream` and the forwarder's
 `POST /keryx/publish`.
 
+### Following a session another client runs
+
+On recent Hermes a `hermes chat -q` one-shot, a cron job or another client's chat runs its turn inside
+the gateway process, while the hub may live in another process (the dashboard, say). The hub owner can
+then watch the turn itself, the way a second Hermes window does: subscribe with
+`GET /keryx/stream?platform=local&chat_id=<stored session id>` (add `&profile=<name>` for a profile
+other than the hub's own). The plugin mints a local attach ticket (as `hermes gateway attach` does, never
+starting a gateway), waits on `session.active_list` until that session has a turn in flight, joins it as
+an extra viewer (`session.resume`), replays the turn so far (`session.events.since`) and streams the
+rest as the usual frames; its `start` frame carries the text `follow`, telling a client to start that
+turn's live view over (a re-attach replays the turn from its beginning). It leaves with `session.detach` when the turn ends and stops watching shortly
+after the last subscriber hangs up. It is read-only: it never submits, steers, interrupts or answers an
+approval. Frames from the plugin's own hooks win: while those arrive for a session, the follower stays
+quiet. `follow: false` in the `keryx_stream` block turns it off; `/keryx/health` lists `stream.follow`
+when it is available. Kanban workers are not listed by `session.active_list`, so they are not followed.
+
 ## Teaching your agent Keryx's formatting
 
 Keryx renders a few markers that only the model can decide to write: inline source citations,
@@ -389,6 +405,7 @@ uses the list to tell "this install cannot do that" from "that is broken".
 | `kanban.run_sessions` | always with the kanban routes: each run in a task detail carries `session_id` (its worker's Hermes session, or `null`) |
 | panel names, `proxy` | the panel routes mounted; the relay is on |
 | `update_channel` | this Hermes keeps a per-install update channel (`hermes_cli/update_channel.py`) |
+| `stream.follow` | `platform=local` subscribers get a read-only follower on the gateway's socket (see [Following a session another client runs](#following-a-session-another-client-runs)) |
 
 `hints` lists the Hermes config knobs that are still off, each with a reason.
 

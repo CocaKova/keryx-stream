@@ -307,6 +307,7 @@ def test_manifest_matches_the_code():
     /keryx/health."""
     from pathlib import Path
 
+    from keryx_stream.phone import TOOLS as PHONE_TOOLS
     from keryx_stream.tour import TOOL_NAME
     from keryx_stream.version import REQUIRES_HERMES, __version__
 
@@ -320,7 +321,7 @@ def test_manifest_matches_the_code():
             current = line.split(":", 1)[0]
             lists.setdefault(current, [])
     assert sorted(lists["provides_hooks"]) == sorted(_ALL_HOOKS)
-    assert lists["provides_tools"] == [TOOL_NAME]
+    assert lists["provides_tools"] == [TOOL_NAME, *PHONE_TOOLS]
     assert f"version: {__version__}\n" in text
     assert f'requires_hermes: "{REQUIRES_HERMES}"' in text
 

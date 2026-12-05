@@ -24,6 +24,22 @@ def platform_key(raw: str, default: str) -> str:
     return platform
 
 
+def _resolve_toolset_fn():
+    """Hermes' ``resolve_toolset``. Hermes main moved ``toolsets`` to ``tools.toolsets``
+    (12-2026, with a forwarding shim at the old path); v0.23.x has only the old path.
+    Looked up by name so either layout works; None means neither has it."""
+    import importlib
+
+    for mod in ("tools.toolsets", "toolsets"):
+        try:
+            fn = getattr(importlib.import_module(mod), "resolve_toolset", None)
+        except ImportError:
+            continue
+        if fn is not None:
+            return fn
+    return None
+
+
 def snapshot(platform: str, locked: list[str], forbidden: list[str]) -> dict:
     """Payload for ``GET /keryx/toolsets`` — same entry shape as ``/v1/toolsets``
     plus ``locked``, keyed to the requested platform's enablement."""
@@ -33,7 +49,7 @@ def snapshot(platform: str, locked: list[str], forbidden: list[str]) -> dict:
         _get_platform_tools,
         _toolset_has_keys,
     )
-    from toolsets import resolve_toolset
+    resolve_toolset = _resolve_toolset_fn()
 
     locked_set = set(locked)
     forbidden_set = set(forbidden)
@@ -44,7 +60,7 @@ def snapshot(platform: str, locked: list[str], forbidden: list[str]) -> dict:
     data = []
     for name, label, desc in _get_effective_configurable_toolsets():
         try:
-            tools = sorted(set(resolve_toolset(name)))
+            tools = sorted(set(resolve_toolset(name))) if resolve_toolset else []
         except Exception:
             tools = []
         data.append(

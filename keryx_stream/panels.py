@@ -30,14 +30,25 @@ logger = logging.getLogger("keryx_stream.panels")
 from .thinking import (  # noqa: E402
     GLM53_LOCAL_EFFORTS,  # noqa: F401 — re-exported for callers of the 0.3 names
     GLM53_LOCAL_OVERRIDES,  # noqa: F401
-    LOCAL_TEMPLATE_EFFORTS,
     LOCAL_TEMPLATE_OVERRIDES,  # noqa: F401
 )
 from .thinking import is_dsv41 as _is_dsv41  # noqa: E402,F401
 from .thinking import is_glm53 as _is_glm53  # noqa: E402,F401
 from .thinking import is_mistral_native as _is_mistral_native  # noqa: E402
-from .thinking import local_template_family as _local_template_family  # noqa: E402
-from .thinking import local_wire_effort as _local_wire_effort  # noqa: E402
+from .thinking import local_ladder as _local_ladder  # noqa: E402
+from .thinking import wire_effort as _wire_effort  # noqa: E402
+
+
+def _local_ladder_started(model: str):
+    """The model's ladder; also starts the server probe the first time a model is seen."""
+    try:
+        from . import effort_probe
+
+        base, key = effort_probe.local_endpoint()
+        effort_probe.ensure(base, key, model)
+    except Exception:
+        pass
+    return _local_ladder(model)
 
 
 def _hermes_home() -> Path:
@@ -98,9 +109,11 @@ def _effort_levels_for(provider: str, model: str) -> list[str] | None:
         elif p in ("kimi-coding", "kimi", "moonshot"):
             levels = _re.kimi_supported_efforts(m)
         elif p == "copilot":
-            from hermes_cli.models import github_model_reasoning_efforts
+            # Gone in Hermes v0.23.3; looked up by name so the plugin still loads there.
+            import importlib
 
-            levels = github_model_reasoning_efforts(m) or None
+            gh_efforts = getattr(importlib.import_module("hermes_cli.models"), "github_model_reasoning_efforts", None)
+            levels = (gh_efforts(m) or None) if gh_efforts else None
         elif p == "zai":
             if any(t in m for t in ("glm-5.3", "glm-5-3", "glm-5p3")):
                 levels = _re.GLM53_EFFORTS
@@ -135,9 +148,9 @@ def _session_route(session_id: str) -> dict[str, Any]:
     if not sid:
         return {}
     try:
-        from hermes_state import SessionDB
+        from . import storage
 
-        row = SessionDB().get_session(sid)
+        row = storage.get_session_row(sid)
     except Exception:
         logger.debug("session route lookup failed for %s", sid, exc_info=True)
         return {}
@@ -300,14 +313,16 @@ def _reasoning_capabilities(
             "labels": {"none": "Off", "high": "On"},
             "current": "none" if effort == "none" else "high",
         }
-    elif local and _local_template_family(model):
-        # See LOCAL_TEMPLATE_EFFORTS: the template's real rungs, plus Hermes's thinking-off.
-        family = _local_template_family(model) or ""
+    elif local and _local_ladder_started(model):
+        # The rungs the SERVER accepts (effort_probe), else the measured family table,
+        # plus Hermes's thinking-off.
+        ladder = _local_ladder(model) or {}
         reasoning = {
             "mode": "effort",
-            "levels": ["none", *LOCAL_TEMPLATE_EFFORTS[family]],
+            "levels": ["none", *ladder["rungs"]],
             "labels": {"none": "Off"},
-            "current": effort if effort == "none" else (_local_wire_effort(effort, family) or effort),
+            "current": effort if effort == "none" else (_wire_effort(effort, model) or effort),
+            "source": ladder["source"],
         }
     elif local:
         # The local serving stack (patched qwen-family templates) validates effort levels —
@@ -727,9 +742,9 @@ def _worker_session_title(title: str) -> str:
     capped exactly as ``_kanban_task_title`` does (room kept for a `` #N`` suffix)."""
     title = " ".join((title or "").split())
     try:
-        from hermes_state import SessionDB
+        from . import storage
 
-        cap = int(SessionDB.MAX_TITLE_LENGTH) - 4
+        cap = storage.max_title_length() - 4
     except Exception:
         cap = 96
     if len(title) > cap:
@@ -1320,6 +1335,17 @@ def _skill_manager():
     return sm
 
 
+def _skills_root(sm) -> Path:
+    """The skills directory. Older Hermes exposed it as skill_manager_tool.SKILLS_DIR;
+    v0.23.x dropped that constant, so fall back to hermes_constants.get_skills_dir()."""
+    root = getattr(sm, "SKILLS_DIR", None)
+    if root is not None:
+        return Path(root)
+    from hermes_constants import get_skills_dir
+
+    return get_skills_dir()
+
+
 def _is_under(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -1390,8 +1416,8 @@ def skill_read(name: str) -> dict[str, Any] | None:
     except OSError:
         return None
     category = None
-    if _is_under(skill_dir, sm.SKILLS_DIR):
-        rel = skill_dir.resolve().relative_to(sm.SKILLS_DIR.resolve())
+    if _is_under(skill_dir, _skills_root(sm)):
+        rel = skill_dir.resolve().relative_to(_skills_root(sm).resolve())
         if len(rel.parts) > 1:
             category = rel.parts[0]
         readonly = False
@@ -1415,13 +1441,52 @@ def skill_read(name: str) -> dict[str, Any] | None:
     }
 
 
+_SKILL_FILE_MAX = 512 * 1024
+
+
+def skill_read_file(name: str, rel: str) -> tuple[int, dict[str, Any]]:
+    """One sidecar file of a skill (references/*.md, scripts, templates), read-only.
+
+    Only paths skill_read itself lists are served: resolved inside the skill dir,
+    no dotfiles, no SKILL.md (the detail already carries it), no .bak. Text only;
+    a binary or oversized file comes back as a note, not bytes."""
+    skill_dir = _find_skill_dir(name)
+    if skill_dir is None:
+        return 404, {"error": {"message": f"unknown skill '{name}'"}}
+    rel = (rel or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or any(part in ("", ".", "..") or part.startswith(".") for part in rel.split("/")):
+        return 400, {"error": {"message": "invalid file path"}}
+    if rel in ("SKILL.md", _SKILL_BAK) or rel.endswith("/" + _SKILL_BAK):
+        return 400, {"error": {"message": "invalid file path"}}
+    target = skill_dir / rel
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        return 404, {"error": {"message": f"no file '{rel}' in skill '{skill_dir.name}'"}}
+    if not _is_under(resolved, skill_dir) or not resolved.is_file():
+        return 404, {"error": {"message": f"no file '{rel}' in skill '{skill_dir.name}'"}}
+    size = resolved.stat().st_size
+    out: dict[str, Any] = {"name": skill_dir.name, "path": rel, "bytes": size, "content": None, "note": None}
+    if size > _SKILL_FILE_MAX:
+        out["note"] = "too large to show"
+        return 200, out
+    raw = resolved.read_bytes()
+    if b"\x00" in raw[:8192]:
+        out["note"] = "binary file"
+        return 200, out
+    try:
+        out["content"] = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        out["note"] = "not UTF-8 text"
+    return 200, out
+
 def skill_write(name: str, content: str) -> tuple[int, dict[str, Any]]:
     sm = _skill_manager()
     found = sm._find_skill(name)
     if not found:
         return 404, {"error": {"message": f"unknown skill '{name}'"}}
     skill_dir: Path = found["path"]
-    if not _is_under(skill_dir, sm.SKILLS_DIR):
+    if not _is_under(skill_dir, _skills_root(sm)):
         return 403, {
             "error": {"message": "skill lives in a read-only external directory"}
         }
@@ -1526,12 +1591,12 @@ def skill_delete(name: str) -> tuple[int, dict[str, Any]]:
     if skill_dir is None:
         return 404, {"error": {"message": f"unknown skill '{name}'"}}
     # Same refusal as skill_write: external dirs are read-only to the phone.
-    if not _is_under(skill_dir, sm.SKILLS_DIR):
+    if not _is_under(skill_dir, _skills_root(sm)):
         return 403, {
             "error": {"message": "skill lives in a read-only external directory"}
         }
     origin = skill_dir.resolve()
-    skills_root = sm.SKILLS_DIR.resolve()
+    skills_root = _skills_root(sm).resolve()
     if origin == skills_root:
         return 400, {"error": {"message": "refusing to delete the skills root"}}
 
@@ -1597,7 +1662,7 @@ def skill_restore(entry_id: str) -> tuple[int, dict[str, Any]]:
     if not str(origin) or not origin.is_absolute():
         return 400, {"error": {"message": "trash entry has no usable origin path"}}
     sm = _skill_manager()
-    if not _is_under(origin, sm.SKILLS_DIR):
+    if not _is_under(origin, _skills_root(sm)):
         return 403, {
             "error": {"message": "trash entry points outside the skills directory"}
         }
@@ -1632,9 +1697,9 @@ def skill_purge(entry_id: str) -> tuple[int, dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Session prune (Keryx 1.8) — thin wrapper over hermes_state's new bulk
-# pruner, mirroring the dashboard's POST /api/sessions/prune body/response
-# byte-for-byte where it matters (the dashboard server is disabled on this
+# Session prune (Keryx 1.8) — thin wrapper over Hermes' bulk pruner (the
+# storage interface since v0.23.3, hermes_state before), mirroring the
+# dashboard's POST /api/sessions/prune body/response byte-for-byte where it matters (the dashboard server is disabled on this
 # box, so this is the phone's only door). Only ENDED sessions are ever
 # touched — that guarantee lives upstream in _prune_filter_where.
 # ---------------------------------------------------------------------------
@@ -1698,9 +1763,11 @@ def sessions_prune(
     )
     own_db = db is None
     if own_db:
-        from hermes_state import SessionDB
+        from . import storage
 
-        db = SessionDB()
+        if storage.has_store():
+            return _sessions_prune_store(body, effective_older, filters)
+        db = storage.legacy_db()
     try:
         if body.get("dry_run"):
             rows = db.list_prune_candidates(**filters)
@@ -1733,6 +1800,51 @@ def sessions_prune(
     finally:
         if own_db:
             db.close()
+
+
+def _sessions_prune_store(
+    body: dict[str, Any], older: float | None, filters: dict[str, Any], sessions_dir: Path | None = None
+) -> dict[str, Any]:
+    """sessions_prune on Hermes v0.23.3+'s storage interface, as the dashboard's own prune does
+    it (hermes_cli/web_routers/sessions.py): the same whole-lineage selection for the preview and
+    the delete, sessions with a live writer left alone, then Hermes' after-prune cleanup."""
+    from . import storage
+
+    filters = dict(filters)
+    filters.pop("older_than_days", None)
+    source = filters.pop("source", None)
+    criteria = storage.prune_criteria(**filters)
+    with storage.open_store() as store:
+        skipped_open = store.maintenance.count_open_prune_matches(older, source, criteria=criteria)
+        if body.get("dry_run"):
+            rows = store.maintenance.list_prune_candidates(older, source, criteria=criteria, whole_lineages=True)
+            return {
+                "ok": True,
+                "removed": 0,
+                "matched": len(rows),
+                "skipped_open": skipped_open,
+                # Rows come ordered by last activity now, so take the start range explicitly.
+                "oldest_started_at": min(r.started_at for r in rows) if rows else None,
+                "newest_started_at": max(r.started_at for r in rows) if rows else None,
+                "sessions": [
+                    {
+                        "id": r.session_id,
+                        "source": r.source,
+                        "title": r.title,
+                        "model": r.model,
+                        "started_at": r.started_at,
+                        "message_count": r.message_count,
+                    }
+                    for r in rows[:_PRUNE_SAMPLE_CAP]
+                ],
+            }
+        if sessions_dir is None:
+            candidate = store.scope.profile_dir / "sessions"
+            sessions_dir = candidate if candidate.exists() else None
+        outcome = store.maintenance.prune_sessions(
+            older, source, criteria=criteria, exclude_active_write_guards=True, media_root=storage.media_root())
+        storage.after_sessions_removed(store, outcome.deleted_ids, sessions_dir)
+        return {"ok": True, "removed": outcome.count, "skipped_open": skipped_open}
 
 
 # ---------------------------------------------------------------------------
@@ -3587,6 +3699,12 @@ def register_panel_routes(router: Any, check_auth) -> list[str]:
             return 404, {"error": {"message": f"unknown skill '{name}'"}}
         return 200, detail
 
+    def _skill_file_get(request, body):
+        name = request.match_info["name"]
+        if _SKILL_NAME_BAD.search(name):
+            return 400, {"error": {"message": "invalid skill name"}}
+        return skill_read_file(name, request.query.get("path", ""))
+
     def _skill_put(request, body):
         name = request.match_info["name"]
         if _SKILL_NAME_BAD.search(name):
@@ -3615,6 +3733,8 @@ def register_panel_routes(router: Any, check_auth) -> list[str]:
         return skill_purge(request.match_info["entry_id"])
 
     router.add_get("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_get))
+    # One sidecar file (?path=references/x.md); {name} never spans a "/", so no clash.
+    router.add_get("/keryx/skills/{name}/file", _make_json_handler(check_auth, _skill_file_get))
     router.add_put("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_put))
     router.add_post("/keryx/skills", _make_json_handler(check_auth, _skill_post))
     router.add_delete("/keryx/skills/{name}", _make_json_handler(check_auth, _skill_delete))

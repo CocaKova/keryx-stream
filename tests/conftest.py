@@ -15,4 +15,7 @@ def _pairing_home(tmp_path, monkeypatch):
     home = tmp_path / "hermes-home"
     home.mkdir()
     monkeypatch.setattr(pairing, "_home", lambda: home)
+    # Hermes' own helpers (skills, config) resolve paths from HERMES_HOME, so a test that
+    # reaches real Hermes code writes into this temp home too, never ~/.hermes.
+    monkeypatch.setenv("HERMES_HOME", str(home))
     return home
