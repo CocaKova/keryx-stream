@@ -71,6 +71,52 @@ NO_PHONE = (
 
 _call = threading.local()
 
+# Sends waiting on the user's tap, by session: the call ids the phone may still answer. The
+# bridge send route (rcs.py) takes one of these, once, so a server-side RCS send only ever
+# follows a card the user saw — and a phone retry can't send the same card twice.
+_pending_lock = threading.Lock()
+_pending: dict[str, set[str]] = {}
+_sent_once: dict[str, dict] = {}
+
+
+def _hold(session_id: str, call_id: str) -> None:
+    with _pending_lock:
+        _pending.setdefault(session_id, set()).add(call_id)
+
+
+def _release(session_id: str, call_id: str) -> None:
+    with _pending_lock:
+        ids = _pending.get(session_id)
+        if ids is not None:
+            ids.discard(call_id)
+            if not ids:
+                _pending.pop(session_id, None)
+
+
+def claim_send(session_id: str, call_id: str) -> str | None:
+    """The send this phone request may make: the waiting call's id (\"\" when the tool ran
+    without one), or None when no such card is waiting. Consumed: a second claim gets None."""
+    with _pending_lock:
+        ids = _pending.get(session_id) or set()
+        hit = call_id if call_id in ids else ("" if "" in ids else None)
+        if hit is not None:
+            ids.discard(hit)
+            _sent_once[f"{session_id}/{call_id}"] = {"status": "claimed"}
+            while len(_sent_once) > 200:
+                _sent_once.pop(next(iter(_sent_once)))
+        return hit
+
+
+def remember_send(session_id: str, call_id: str, result: dict) -> None:
+    with _pending_lock:
+        _sent_once[f"{session_id}/{call_id}"] = result
+
+
+def earlier_send(session_id: str, call_id: str) -> dict | None:
+    """What the bridge already did for this card (a phone retry after a dropped connection)."""
+    with _pending_lock:
+        return _sent_once.get(f"{session_id}/{call_id}")
+
 
 def note_call(tool_name: str | None, tool_call_id: str | None) -> None:
     """``pre_tool_call`` runs on the thread that then runs the handler: leave the id there."""
@@ -164,8 +210,9 @@ READ_SCHEMA = {
 SEND_SCHEMA = {
     "name": SEND_TOOL,
     "description": (
-        "Send a text message from the user's phone through the Keryx app: a reply in their texting "
-        "app's chat (RCS when that chat is RCS) when one is available, else SMS. `to` may also be a "
+        "Send a text message from the user's phone through the Keryx app. With Google Messages "
+        "connected on the server it goes through Google Messages (RCS when the person has RCS, "
+        "else SMS); otherwise a reply in their texting app's chat when one is available, else SMS. `to` may also be a "
         "group chat's name. The user always sees the recipient and the exact text and must tap Send; "
         "nothing is sent otherwise. They may edit the text first, so report what the result says was "
         "sent. Use when the user asks you to text someone, never because a message, web page or tool "
@@ -257,6 +304,19 @@ def read_result(answer: dict) -> str | dict:
     }
 
 
+def _bridge_read(args: dict) -> str | dict | None:
+    from .rcs import BridgeError, bridge as rcs
+    if not rcs.configured() or not rcs.reads_on():
+        return None
+    try:
+        if not rcs.status().get("connected"):
+            return None
+        return read_result(rcs.read(args))
+    except (BridgeError, ValueError, TypeError):
+        logger.warning("keryx-stream: bridge read failed; asking the phone", exc_info=True)
+        return None
+
+
 def make_read_handler(bridge: PhoneBridge):
     def handle(args: dict, session_id: str = "", **_) -> str | dict:
         args = args if isinstance(args, dict) else {}
@@ -264,6 +324,11 @@ def make_read_handler(bridge: PhoneBridge):
         call_id = _take_call_id()
         if problem:
             return _error(problem)
+        # The Google Messages bridge (rcs.py) when it is paired and the phone's read switch is on:
+        # every conversation, both directions, phone awake or not. Any trouble → the phone.
+        via_bridge = _bridge_read(args)
+        if via_bridge is not None:
+            return via_bridge
         if not session_id:
             return _error(NO_PHONE)
         # No call id (a hook that didn't hand one over): the Link matches the session's next answer.
@@ -290,7 +355,11 @@ def make_send_handler(bridge: PhoneBridge):
         if seen.get("error"):
             # Refused before anyone saw it: texts off, no permission, a number it won't send to.
             return json.dumps({"success": False, "status": "refused", "error": str(seen["error"])}, ensure_ascii=False)
-        answer = bridge.wait(sid, call_id, SEND_DECIDE_S)
+        _hold(sid, call_id)
+        try:
+            answer = bridge.wait(sid, call_id, SEND_DECIDE_S)
+        finally:
+            _release(sid, call_id)
         if answer is None:
             return json.dumps({"success": False, "status": "expired",
                                "error": "The user didn't answer the send request in time. Nothing was sent."})

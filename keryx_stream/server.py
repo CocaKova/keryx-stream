@@ -403,6 +403,11 @@ def build_app(config) -> object:
     app.router.add_put("/keryx/toolsets/{name}", handle_toolset_put)
     app.router.add_get("/keryx/update/channel", handle_update_channel_get)
     app.router.add_put("/keryx/update/channel", handle_update_channel_put)
+    try:
+        from .rcs import register_routes as register_rcs_routes
+        register_rcs_routes(app.router, check_auth)
+    except Exception:
+        logger.warning("keryx-stream: RCS bridge routes unavailable", exc_info=True)
     if config.panels:
         # The panels lean on Hermes internals; the stream must not go down with
         # them if a Hermes release moves something they import.
