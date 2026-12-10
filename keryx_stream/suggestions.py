@@ -11,6 +11,12 @@ the app keeps its own generic starters meanwhile.
 
 Everything is read from the profile's own home, so a bot's suggestions come
 from that bot's conversations, and nothing here is specific to one user.
+
+On Hermes 1.0+, with the operator's ``llm.side_question`` grant, a stale answer
+is refreshed right after a turn instead: the session's own agent is asked
+through ``ctx.side_question``, on the prompt cache that turn just warmed, so
+the refresh costs a few output tokens rather than a cold call. Without the
+grant (or on an older Hermes) the auxiliary call above is used unchanged.
 """
 from __future__ import annotations
 
@@ -136,6 +142,32 @@ def _call_aux(messages: list[dict]) -> str:
     return response.choices[0].message.content or ""
 
 
+# ctx.side_question caps the prompt (agent/side_question_lease.py MAX_PROMPT_CHARS = 4096).
+SIDE_PROMPT_MAX_CHARS = 4000
+SIDE_QUESTION_TIMEOUT_S = 45.0
+
+
+def side_prompt(titles: list[str], notes: str, limit: int = SIDE_PROMPT_MAX_CHARS) -> str:
+    """The same request as build_messages, as one side question that fits the cap:
+    oldest titles go first, then the notes are cut."""
+    titles = list(titles)
+    while True:
+        messages = build_messages(titles, notes)
+        text = (
+            messages[0]["content"]
+            + " This is a side request from the chat app, not part of the conversation: "
+            "answer with the JSON only.\n\n" + messages[1]["content"]
+        )
+        if len(text) <= limit:
+            return text
+        if titles:
+            titles.pop()
+        elif notes:
+            notes = notes[: max(0, len(notes) - (len(text) - limit))]
+        else:
+            return text[:limit]
+
+
 def generate(home: Path, call: Callable[[list[dict]], str] = _call_aux) -> list[str]:
     titles = recent_titles(home)
     notes = user_notes(home)
@@ -199,6 +231,46 @@ class SuggestionCache:
         threading.Thread(target=ctx.run, args=(self._run, home), name="keryx-suggestions", daemon=True).start()
         return True
 
+    def stale(self, home: Path) -> bool:
+        """A cached answer exists (the app has asked for this profile) and is past its TTL."""
+        cached = self._read(home)
+        return cached is not None and self._now() - float(cached.get("generated_at") or 0) >= CACHE_TTL_S
+
+    def refresh_via(self, home: Path, ask: Callable[[str], str | None]) -> bool:
+        """Refresh a stale answer with ``ask`` (one side question) on a background thread.
+
+        Only when the app has asked before and nothing else is generating; a None or
+        unparseable reply leaves the cache as it was, so the app's next request falls
+        back to the auxiliary call. True when a refresh was started.
+        """
+        key = str(home)
+        if not self.stale(home):
+            return False
+        with self._lock:
+            if key in self._running:
+                return False
+            self._running.add(key)
+
+        def run() -> None:
+            try:
+                titles = recent_titles(home)
+                notes = user_notes(home)
+                if not titles and not notes:
+                    return
+                prompts = parse_prompts(ask(side_prompt(titles, notes)) or "")
+                if prompts:
+                    self._write(home, prompts)
+                    self._failed_at.pop(key, None)
+            except Exception:
+                logger.debug("keryx-stream: side-question suggestions for %s failed", home, exc_info=True)
+            finally:
+                with self._lock:
+                    self._running.discard(key)
+
+        ctx = contextvars.copy_context()
+        threading.Thread(target=ctx.run, args=(run,), name="keryx-suggestions-side", daemon=True).start()
+        return True
+
     def get(self, home: Path, refresh: bool = False) -> dict:
         cached = self._read(home)
         fresh = cached is not None and self._now() - float(cached.get("generated_at") or 0) < CACHE_TTL_S
@@ -233,3 +305,19 @@ def suggestions_route(request, body) -> tuple[int, dict]:
         return 404, {"error": {"message": "no such profile"}}
     refresh = str(request.query.get("refresh", "")).lower() in ("1", "true")
     return 200, _CACHE.get(home, refresh=refresh)
+
+
+def after_turn(side_question: Callable[..., str | None], token: str) -> bool:
+    """post_llm_call: spend the turn's side-question token on this profile's
+    suggestions when they are due. The token is shared by every plugin of the
+    profile and buys one request, so it is only touched when a refresh is needed."""
+    if not token or not callable(side_question):
+        return False
+    from hermes_constants import get_hermes_home
+
+    home = Path(get_hermes_home())
+
+    def ask(prompt: str) -> str | None:
+        return side_question(token, prompt, timeout=SIDE_QUESTION_TIMEOUT_S)
+
+    return _CACHE.refresh_via(home, ask)

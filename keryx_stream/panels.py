@@ -2206,6 +2206,10 @@ _CONFIG_KNOBS: dict[str, dict[str, Any]] = {
     "delegation_max_iterations": {
         "section": "delegation", "path": ["max_iterations"], "kind": "int",
         "min": 5, "max": 500, "default": 250,
+        # Hermes 1.0 dropped the 250 cap: the default is None (no ceiling) and
+        # 0 is one of its spellings of "unlimited". _knob_spec() switches the
+        # knob to that shape only on a Hermes whose default is None.
+        "unlimited": 0,
         "applies": "next session", "label": "Subagent turns", "group": "Delegation",
         "description": "Turn ceiling for one subagent.",
     },
@@ -2334,6 +2338,33 @@ def _knob_available(spec: dict[str, Any], defaults: dict | None) -> bool:
     return True
 
 
+def _knob_spec(spec: dict[str, Any], defaults: dict | None) -> dict[str, Any]:
+    """The knob as the running Hermes sees it.
+
+    A knob carrying `unlimited` (the int Hermes reads as "no cap") turns into
+    an uncapped-by-default knob when this Hermes' default for it is None:
+    absent from config.yaml then shows that value, the setter accepts it, and
+    the description says so. On an older Hermes with a numeric default the
+    table entry is used unchanged.
+    """
+    if "unlimited" not in spec or not isinstance(defaults, dict):
+        return spec
+    node: Any = defaults.get(spec["section"])
+    for part in spec["path"]:
+        if not isinstance(node, dict) or part not in node:
+            return spec
+        node = node[part]
+    if node is not None:
+        return spec
+    unlimited = spec["unlimited"]
+    return {
+        **spec,
+        "default": unlimited,
+        "min": min(spec.get("min", unlimited), unlimited),
+        "description": f"{spec['description']} {unlimited} = unlimited (the default).",
+    }
+
+
 def _config_locked() -> set:
     """Knob keys the operator has frozen: `keryx_stream.config_locked` in
     config.yaml (non-secret settings live there, not in the environment)."""
@@ -2354,6 +2385,7 @@ def config_knobs_snapshot() -> dict:
     for key, spec in _CONFIG_KNOBS.items():
         if not _knob_available(spec, defaults):
             continue
+        spec = _knob_spec(spec, defaults)
         value = _knob_value(cfg, spec)
         if value is None:
             value = spec["default"]
@@ -2378,8 +2410,10 @@ def config_knob_set(key: Any, value: Any) -> tuple[int, dict]:
     spec = _CONFIG_KNOBS.get(str(key or ""))
     if spec is None:
         return 400, {"error": {"message": f"unknown config key '{key}'"}}
-    if not _knob_available(spec, _hermes_defaults()):
+    defaults = _hermes_defaults()
+    if not _knob_available(spec, defaults):
         return 400, {"error": {"message": f"'{key}' is not a setting in this Hermes version"}}
+    spec = _knob_spec(spec, defaults)
     if str(key) in _config_locked():
         return 403, {"error": {"message": f"'{key}' is locked by the operator"}}
     kind = spec["kind"]
@@ -2638,13 +2672,34 @@ def logs_tail(lines_q: str) -> tuple[int, dict]:
         return 501, {"error": {"message": "no log source available on this install"}}
 
     try:
-        from agent.redact import redact_sensitive_text
-
-        text = redact_sensitive_text(text)
+        text = redact_outbound(text)
     except Exception:
         # Fail CLOSED: unredacted logs never leave the gateway.
         return 500, {"error": {"message": "log redaction unavailable"}}
     return 200, {"source": source, "lines": lines, "text": text}
+
+
+# ctx.redact_text (Hermes 1.0+), handed over by register(); None on older Hermes.
+_REDACT_TEXT: Any = None
+
+
+def set_redactor(fn: Any) -> None:
+    """Use the plugin context's ``redact_text`` for text leaving the gateway."""
+    global _REDACT_TEXT
+    _REDACT_TEXT = fn if callable(fn) else None
+
+
+def redact_outbound(text: str) -> str:
+    """Redact text bound for the phone; raises when no redactor can load, so
+    callers fail closed. ``force=True``: it leaves the machine, so the
+    operator's ``security.redact_secrets`` switch does not apply. Older Hermes
+    has no ``ctx.redact_text``; there the core helper is called directly."""
+    fn = _REDACT_TEXT
+    if fn is not None:
+        return fn(text, force=True)
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(text)
 
 
 # One swap at a time; a second tap while vLLM is still booting only hurts.
@@ -3276,9 +3331,7 @@ def update_probe() -> tuple[int, dict]:
         # Same fail-closed rule the log tail uses: unredacted output never leaves
         # the gateway, and a probe prints whatever the operator's script prints.
         try:
-            from agent.redact import redact_sensitive_text
-
-            out = redact_sensitive_text(out)
+            out = redact_outbound(out)
         except Exception:
             out = "(probe output withheld — redaction unavailable)"
         if len(out) > _PROBE_OUTPUT_MAX:

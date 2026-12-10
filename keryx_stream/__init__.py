@@ -200,7 +200,8 @@ class HookSet(dict):
 
 def _make_hook_callbacks(config: PluginConfig, publish: Callable[..., None],
                          routes: SessionRoutes | None = None, *, background: bool = True,
-                         diffs: EditDiffs | None = None) -> HookSet:
+                         diffs: EditDiffs | None = None,
+                         side_question: Callable[..., Any] | None = None) -> HookSet:
     """Return the hook callbacks bound to this config and a publish function
     (hub or forwarder). Exposed for tests."""
     routes = routes or SessionRoutes()
@@ -317,11 +318,19 @@ def _make_hook_callbacks(config: PluginConfig, publish: Callable[..., None],
                 "provider": str(provider or ""), "base_url": str(base_url or ""),
             })
 
-    def on_turn_end(*, session_id=None, turn_id="", assistant_response=None, **_):
+    def on_turn_end(*, session_id=None, turn_id="", assistant_response=None, side_question_token=None, **_):
         sid = str(session_id or "").strip()
         if sid:
             tracker.turn_end(sid, str(turn_id or ""),
                              assistant_response if isinstance(assistant_response, str) else "")
+        if side_question is not None and side_question_token:
+            # Hermes 1.0+: refresh due starter suggestions on this turn's warm cache.
+            try:
+                from .suggestions import after_turn
+
+                after_turn(side_question, str(side_question_token))
+            except Exception:
+                logger.debug("keryx-stream: side-question suggestions skipped", exc_info=True)
 
     def on_subagent_start(*, parent_session_id=None, parent_turn_id="", child_session_id=None,
                           child_subagent_id=None, child_role=None, child_goal=None, **_):
@@ -548,8 +557,21 @@ def register(ctx) -> None:
         logger.warning("keryx-stream: forward mode without a bearer token — "
                        "the hub owner will refuse every forwarded event.")
 
+    # Hermes 1.0+ plugin-context helpers; absent on older Hermes, where the
+    # previous paths stay in use.
+    side_question = getattr(ctx, "side_question", None)
+    side_question = side_question if callable(side_question) else None
+    if side_question is not None:
+        probe.registered("side_question")
+    redact_text = getattr(ctx, "redact_text", None)
+    if callable(redact_text):
+        from .panels import set_redactor
+
+        set_redactor(redact_text)
+        probe.registered("redact_text")
+
     valid_hooks = _valid_names("hermes_cli.plugins", "VALID_HOOKS")
-    for hook_name, cb in _make_hook_callbacks(config, publish).items():
+    for hook_name, cb in _make_hook_callbacks(config, publish, side_question=side_question).items():
         if valid_hooks is not None and hook_name not in valid_hooks:
             logger.info("keryx-stream: this Hermes has no '%s' hook — that part of the "
                         "side-channel stays off.", hook_name)

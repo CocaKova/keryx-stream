@@ -204,6 +204,18 @@ display:
 `KERYX_THINKING_KWARGS=off` in the environment turns the reasoning middleware off without editing
 config.
 
+**Hermes 1.0 extras (optional).** On Hermes 1.0 or newer the plugin uses two plugin-context helpers
+when they exist, and keeps the older paths otherwise:
+
+- `ctx.redact_text` redacts the log tail and update-probe output the app can read (always, whatever
+  `security.redact_secrets` says, because that text leaves the machine).
+- `ctx.side_question` refreshes the app's starter suggestions right after a turn, on the prompt cache
+  that turn warmed, instead of a separate call to the auxiliary model. It runs only when the
+  suggestions are past their six-hour lifetime, and only with your consent: the manifest declares
+  `llm.side_question`, and Hermes uses it only once you grant it
+  (`plugins.entries.keryx-stream.granted_capabilities: [llm.side_question]`; `hermes plugins
+  capabilities` shows the state). Without the grant nothing changes.
+
 ### Routes that can change the host
 
 Every route needs the bearer token. Beyond that, two features can run commands or touch files outside

@@ -92,6 +92,9 @@ def test_declared_kind_matches_the_real_default_type(key):
     if key in _NOT_IN_DEFAULTS:
         pytest.skip("knob targets a Keryx-managed section")
     actual = _resolve_or_skip(spec)
+    if actual is None and "unlimited" in spec:
+        # Hermes 1.0+: None means no cap; the knob shows its `unlimited` value.
+        actual = ks._knob_spec(spec, DEFAULTS)["default"]
     kind = spec["kind"]
     if kind == "bool":
         assert isinstance(actual, bool), f"{key}: declared bool, default is {actual!r}"
@@ -115,7 +118,10 @@ def test_declared_default_matches_hermes_default(key):
     if key in _NOT_IN_DEFAULTS:
         pytest.skip("knob targets a Keryx-managed section")
     actual = _resolve_or_skip(spec)
-    declared = spec["default"]
+    if actual is None and "unlimited" in spec:
+        # Hermes 1.0+: None means no cap, which the knob spells `unlimited`.
+        actual = spec["unlimited"]
+    declared = ks._knob_spec(spec, DEFAULTS)["default"]
     if spec["kind"] == "float":
         assert float(declared) == pytest.approx(float(actual)), key
     else:
@@ -228,3 +234,36 @@ def test_knobs_follow_the_settings_the_running_hermes_has(monkeypatch):
     monkeypatch.setattr(ks, "_hermes_defaults", lambda: None)
     shown = {k["key"] for k in ks.config_knobs_snapshot()["knobs"]}
     assert shown == set(KNOBS)
+
+
+def test_unlimited_knob_follows_the_running_hermes_default():
+    """delegation.max_iterations: 250 on Hermes before 1.0, None (no cap) since.
+    The knob keeps the numeric default on the old shape and shows the unlimited
+    spelling, accepted by the setter, on the new one."""
+    spec = KNOBS["delegation_max_iterations"]
+    old = {"delegation": {"max_iterations": 250}}
+    new = {"delegation": {"max_iterations": None}}
+    assert ks._knob_spec(spec, old) is spec
+    assert ks._knob_spec(spec, None) is spec
+    shown = ks._knob_spec(spec, new)
+    assert shown["default"] == 0 and shown["min"] == 0 and shown["max"] == spec["max"]
+    assert "unlimited" in shown["description"]
+
+
+def test_unlimited_knob_snapshot_and_setter(monkeypatch):
+    import hermes_cli.config as hc
+
+    saved = {}
+    monkeypatch.setattr(hc, "load_config", lambda: {})
+    monkeypatch.setattr(hc, "save_config", lambda cfg: saved.update(cfg))
+    monkeypatch.setattr(ks, "_hermes_defaults", lambda: {"delegation": {"max_iterations": None}})
+    knob = next(k for k in ks.config_knobs_snapshot()["knobs"] if k["key"] == "delegation_max_iterations")
+    assert knob["value"] == 0 and knob["min"] == 0
+    status, body = ks.config_knob_set("delegation_max_iterations", 0)
+    assert status == 200 and saved["delegation"]["max_iterations"] == 0
+
+    monkeypatch.setattr(ks, "_hermes_defaults", lambda: {"delegation": {"max_iterations": 250}})
+    knob = next(k for k in ks.config_knobs_snapshot()["knobs"] if k["key"] == "delegation_max_iterations")
+    assert knob["value"] == 250 and knob["min"] == 5
+    status, _ = ks.config_knob_set("delegation_max_iterations", 0)
+    assert status == 400
