@@ -18,6 +18,11 @@ Configuration (environment or the Hermes .env, never committed):
   KERYX_RCS_MATRIX_URL     the homeserver the bridge's account lives on, e.g. http://host:8008
   KERYX_RCS_MATRIX_TOKEN   that account's access token (HERMES_TEXTS is read too)
   KERYX_RCS_PROVISION_URL  optional; default <matrix url>/_matrix/provision/v3
+  KERYX_RCS_STALE_HOURS    optional; default 24. "Connected" only means the Google login holds:
+                           a bridge can stay logged in and still drop every new text (12-01→12-21:
+                           a Google Messages ID-format change made it file every message as an
+                           edit of one old one). When the newest bridged text is older than this,
+                           status says stale, reads ask the phone first and carry a warning.
 Unset → the feature reports itself unavailable and nothing changes.
 """
 from __future__ import annotations
@@ -45,6 +50,19 @@ ROOM_CACHE_S = 300
 SEND_CONFIRM_S = 40       # how long a send waits for Google Messages to say it went
 ROOM_PAGE = 100
 MAX_ROOMS = 200
+LATEST_CACHE_S = 300
+STALE_HOURS = 24.0
+INVITE_DRAIN_PAUSE_S = 3.0
+INVITE_DRAIN_ROUNDS = 40
+
+
+def _stale_hours() -> float:
+    from .auth import _resolve
+    try:
+        h = float(_resolve(("KERYX_RCS_STALE_HOURS",))[0] or STALE_HOURS)
+    except ValueError:
+        return STALE_HOURS
+    return h if h > 0 else STALE_HOURS
 
 
 def looks_like_code(body: str) -> bool:
@@ -78,6 +96,8 @@ class RcsBridge:
         self._lock = threading.Lock()
         self._rooms: dict[str, dict] = {}
         self._rooms_at = 0.0
+        self._latest: tuple[float, int] = (0.0, 0)   # (checked at, newest message ms)
+        self._draining = False
 
     # ---- plumbing ----------------------------------------------------------------------------
 
@@ -152,7 +172,60 @@ class RcsBridge:
             out["login_id"] = pick.get("id")
             out["name"] = pick.get("name") or None
             out["state"] = (pick.get("state") or {}).get("state_event")
+        if live:
+            out.update(self.freshness())
         return out
+
+    # ---- freshness: is anything still coming through? -----------------------------------------
+
+    def latest_ms(self) -> int:
+        """The newest message the bridge has put in any room, in ms (0 = none or unknown).
+        One /sync with the last 10 messages per room (a bridge restart re-uploads media as edits, which
+        crowd a shorter window); the bridge bot's notices and edits don't count."""
+        with self._lock:
+            at, ms = self._latest
+            if at and time.monotonic() - at < LATEST_CACHE_S:
+                return ms
+        flt = json.dumps({"presence": {"types": []}, "account_data": {"types": []},
+                          "room": {"timeline": {"limit": 10, "types": ["m.room.message"]}, "state": {"types": []},
+                                   "ephemeral": {"types": []}, "account_data": {"types": []}}})
+        joined = ((self._mx("/sync?timeout=0&filter=" + urllib.parse.quote(flt), timeout=30)
+                   .get("rooms") or {}).get("join") or {})
+        bot = self._bot()
+        newest = 0
+        for room in joined.values():
+            for ev in (room.get("timeline") or {}).get("events") or []:
+                rel = (ev.get("content") or {}).get("m.relates_to") or {}
+                if ev.get("sender") == bot or rel.get("rel_type") == "m.replace":
+                    continue
+                newest = max(newest, int(ev.get("origin_server_ts") or 0))
+        with self._lock:
+            self._latest = (time.monotonic(), newest)
+        return newest
+
+    def freshness(self) -> dict:
+        """{"last_message_at", "stale"} for status and reads; {} when it can't be told."""
+        try:
+            ms = self.latest_ms()
+        except BridgeError:
+            return {}
+        if not ms:
+            return {}
+        age_h = (time.time() * 1000 - ms) / 3_600_000
+        out = {"last_message_at": datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M"),
+               "stale": age_h > _stale_hours()}
+        if out["stale"]:
+            logger.warning("keryx-stream: RCS bridge looks stuck: newest bridged text is %.0f h old", age_h)
+        return out
+
+    def stale_note(self) -> str:
+        """A warning for a read when the bridge looks stuck, else ""."""
+        f = self.freshness()
+        if not f.get("stale"):
+            return ""
+        return (f"The Google Messages bridge's newest text is from {f['last_message_at']}, so it may have "
+                "stopped bringing new texts in while still showing connected. Anything newer may be missing: "
+                "tell the user to check Keryx Settings → Texts.")
 
     @staticmethod
     def _step(resp: dict) -> dict:
@@ -243,6 +316,9 @@ class RcsBridge:
         return rooms
 
     def _accept_invites(self, cap: int = 8) -> int:
+        return self._accept_invites_once(cap, drain=True)
+
+    def _accept_invites_once(self, cap: int = 8, drain: bool = False) -> int:
         """The bridge opens a room per conversation and invites our account; nobody accepts
         those, so a new conversation would stay unreadable. Join the ones the bridge sent
         (its bot or one of its ghosts), a few per refresh to stay under Synapse's rate limit."""
@@ -271,7 +347,31 @@ class RcsBridge:
                 joined += 1
             except BridgeError:
                 logger.debug("keryx-stream: RCS invite join failed", exc_info=True)
+        if drain and joined >= cap:
+            self._drain_invites_later(cap)
         return joined
+
+    def _drain_invites_later(self, cap: int) -> None:
+        """A resync can invite our account to dozens of rooms at once; a few per refresh would leave
+        some conversations unreadable for an hour. Keep joining in the background, paced, one drainer."""
+        with self._lock:
+            if self._draining:
+                return
+            self._draining = True
+
+        def run():
+            try:
+                for _ in range(INVITE_DRAIN_ROUNDS):
+                    time.sleep(INVITE_DRAIN_PAUSE_S)
+                    if self._accept_invites_once(cap) < cap:
+                        break
+                with self._lock:
+                    self._rooms_at = 0.0   # the next read sees the new rooms
+            finally:
+                with self._lock:
+                    self._draining = False
+
+        threading.Thread(target=run, name="keryx-rcs-invites", daemon=True).start()
 
     def _self_ids(self) -> set[str]:
         """Our own account and the bridge bot. Messages the user sent from the phone arrive from
@@ -394,6 +494,9 @@ class RcsBridge:
         if hidden:
             out["hidden_codes"] = hidden
         out["note"] = "Read from the Google Messages bridge on the server: SMS and RCS, both directions."
+        stale = self.stale_note()
+        if stale:
+            out["bridge_stale"] = stale
         return out
 
 
