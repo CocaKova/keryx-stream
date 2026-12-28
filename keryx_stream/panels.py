@@ -34,6 +34,7 @@ from .thinking import (  # noqa: E402
 )
 from .thinking import is_dsv41 as _is_dsv41  # noqa: E402,F401
 from .thinking import is_glm53 as _is_glm53  # noqa: E402,F401
+from .thinking import is_mistral5 as _is_mistral5  # noqa: E402
 from .thinking import is_mistral_native as _is_mistral_native  # noqa: E402
 from .thinking import local_ladder as _local_ladder  # noqa: E402
 from .thinking import wire_effort as _wire_effort  # noqa: E402
@@ -203,7 +204,7 @@ def _reasoning_capabilities(
 
     Levels come from Hermes's own per-provider effort tables (see ``_effort_levels_for``)
     — a Grok session gets Grok's ladder, not the local brain's. Local custom providers keep
-    the on-device rules (Mistral-native = binary switch; the patched qwen stack's ladder).
+    the on-device rules (older Mistral = binary switch; a local family's own ladder).
     """
     cfg_model = ""
     cfg_provider = ""
@@ -304,9 +305,9 @@ def _reasoning_capabilities(
         provider = cfg_provider
 
     local = provider == "custom" or provider.startswith("custom:") or provider in local_slugs
-    if local and _is_mistral_native(model):
-        # Mistral-native tokenizers accept only none/high on reasoning_effort — for them a
-        # binary switch is the honest declaration.
+    if local and _is_mistral_native(model) and not _is_mistral5(model):
+        # Mistral-native tokenizers before Mistral 5 accept only none/high on reasoning_effort —
+        # for them a binary switch is the honest declaration. Mistral 5 is graded (its ladder).
         reasoning: dict[str, Any] = {
             "mode": "binary",
             "levels": ["none", "high"],
