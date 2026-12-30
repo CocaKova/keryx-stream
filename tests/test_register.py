@@ -205,6 +205,7 @@ def test_register_forwards_when_port_taken(monkeypatch):
         def __init__(self, url, token, resolve=None):
             created.append((url, token))
             self.publish = lambda *a: None
+            self.close = lambda: None
 
     import keryx_stream.forwarder as fwd
     monkeypatch.setattr(fwd, "Forwarder", FakeForwarder)

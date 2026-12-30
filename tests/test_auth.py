@@ -130,6 +130,7 @@ def test_forward_mode_hands_the_resolved_token_to_the_forwarder(clean_env, tmp_p
         def __init__(self, url, token, resolve=None):
             created.append((url, token, resolve))
             self.publish = lambda *a: None
+            self.close = lambda: None
 
     import keryx_stream.forwarder as fwd
     clean_env.setattr(fwd, "Forwarder", FakeForwarder)

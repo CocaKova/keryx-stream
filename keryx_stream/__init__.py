@@ -201,7 +201,8 @@ class HookSet(dict):
 def _make_hook_callbacks(config: PluginConfig, publish: Callable[..., None],
                          routes: SessionRoutes | None = None, *, background: bool = True,
                          diffs: EditDiffs | None = None,
-                         side_question: Callable[..., Any] | None = None) -> HookSet:
+                         side_question: Callable[..., Any] | None = None,
+                         closers: list[Callable[[], None]] | None = None) -> HookSet:
     """Return the hook callbacks bound to this config and a publish function
     (hub or forwarder). Exposed for tests."""
     routes = routes or SessionRoutes()
@@ -237,6 +238,8 @@ def _make_hook_callbacks(config: PluginConfig, publish: Callable[..., None],
         context_length=_context_length,
         background=background,
     )
+    if closers is not None:
+        closers.append(tracker.close)
 
     def on_dispatch(*, session_store=None, gateway=None, **_):
         """Observer only — borrows the gateway's session store, never touches
@@ -404,7 +407,9 @@ def _start_sse_server(config: PluginConfig) -> asyncio.AbstractEventLoop | None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app = build_app(config)
-    runner = web.AppRunner(app)
+    # The live streams never finish by themselves; on a reload they are cut after this long
+    # (the app reconnects) instead of holding the port for aiohttp's default 60 s.
+    runner = web.AppRunner(app, shutdown_timeout=0.5)
     try:
         loop.run_until_complete(runner.setup())
         site = web.TCPSite(runner, config.host, config.port)
@@ -422,7 +427,34 @@ def _start_sse_server(config: PluginConfig) -> asyncio.AbstractEventLoop | None:
         loop.close()
         return None
     logger.info("keryx-stream: SSE side-channel listening on %s:%s", config.host, config.port)
+    _runners[loop] = runner
     return loop
+
+
+def _stop_sse_server(loop: asyncio.AbstractEventLoop, thread: threading.Thread | None,
+                     timeout: float = 4.0) -> None:
+    """Free the port and end the server thread, so the next load (a plugin update, or Hermes
+    reloading every plugin because another one updated) binds it with ITS code. Without this
+    the old server lives on and the new load only forwards to it."""
+    runner = _runners.pop(loop, None)
+    if runner is None or loop.is_closed():
+        return
+    if thread is None or not thread.is_alive():  # registered but never served
+        loop.run_until_complete(runner.cleanup())
+        loop.close()
+        return
+
+    async def _down() -> None:
+        try:
+            await runner.cleanup()
+        finally:
+            loop.stop()
+
+    asyncio.run_coroutine_threadsafe(_down(), loop)
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        logger.warning("keryx-stream: the side-channel did not stop within %.0f s; the next load "
+                       "forwards to it until the gateway restarts", timeout)
 
 
 def _serve_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -433,7 +465,8 @@ def _serve_loop(loop: asyncio.AbstractEventLoop) -> None:
         loop.close()
 
 
-def _publisher(config: PluginConfig, loop: asyncio.AbstractEventLoop | None):
+def _publisher(config: PluginConfig, loop: asyncio.AbstractEventLoop | None,
+               closers: list[Callable[[], None]] | None = None):
     """The publish function the hook callbacks close over: hub (this process
     owns the side-channel) or HTTP forwarder (someone else does). Either way
     every event is noted by the probe, so /keryx/health reflects what was fed."""
@@ -449,6 +482,8 @@ def _publisher(config: PluginConfig, loop: asyncio.AbstractEventLoop | None):
         config.token,
         resolve=resolve_token,
     )
+    if closers is not None:
+        closers.append(forwarder.close)
     return forwarder.publish
 
 
@@ -500,6 +535,7 @@ def _log_hints(forwarding: bool) -> None:
 
 
 _server_thread: threading.Thread | None = None
+_runners: dict[asyncio.AbstractEventLoop, Any] = {}  # serving loop -> its aiohttp runner
 
 
 def _link_base(config: PluginConfig) -> str:
@@ -552,7 +588,8 @@ def register(ctx) -> None:
         )
 
     loop = _start_sse_server(config)
-    publish = _publisher(config, loop)
+    closers: list[Callable[[], None]] = []  # what an unload must stop (ctx.on_unload below)
+    publish = _publisher(config, loop, closers)
     if loop is None and not config.token:
         logger.warning("keryx-stream: forward mode without a bearer token — "
                        "the hub owner will refuse every forwarded event.")
@@ -571,7 +608,8 @@ def register(ctx) -> None:
         probe.registered("redact_text")
 
     valid_hooks = _valid_names("hermes_cli.plugins", "VALID_HOOKS")
-    for hook_name, cb in _make_hook_callbacks(config, publish, side_question=side_question).items():
+    for hook_name, cb in _make_hook_callbacks(config, publish, side_question=side_question,
+                                              closers=closers).items():
         if valid_hooks is not None and hook_name not in valid_hooks:
             logger.info("keryx-stream: this Hermes has no '%s' hook — that part of the "
                         "side-channel stays off.", hook_name)
@@ -621,3 +659,25 @@ def register(ctx) -> None:
             target=_serve_loop, args=(loop,), name="keryx-stream-sse", daemon=True
         )
         _server_thread.start()
+
+    # Hermes 1.0+: a plugin update swaps the code in the running gateway. Registered last, so
+    # it runs first on unload. Older Hermes has no on_unload and restarts instead.
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        thread = _server_thread
+
+        def _unload() -> None:
+            for close in closers:
+                try:
+                    close()
+                except Exception:
+                    logger.debug("keryx-stream: a worker did not stop cleanly", exc_info=True)
+            if loop is not None:
+                _stop_sse_server(loop, thread)
+
+        try:
+            on_unload(_unload)
+            probe.registered("on_unload")
+        except Exception:
+            logger.warning("keryx-stream: could not register the unload step; plugin updates "
+                           "need a gateway restart", exc_info=True)
