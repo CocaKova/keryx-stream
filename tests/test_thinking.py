@@ -65,6 +65,30 @@ def test_mistral_native_never_gets_template_kwargs():
     assert map_request(_req("none"), "mistral-small")["reasoning_effort"] == "none"
 
 
+@pytest.mark.parametrize("effort, rung", [
+    ("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max"), ("none", "none"),
+])
+@pytest.mark.parametrize("model", ["Mistral-5-Flash-1217-Uncensored", "Mistral-5-Nano", "nemochonk-nano"])
+def test_mistral5_is_graded_on_the_top_level_field_alone(model, effort, rung):
+    out = map_request(_req(effort, extra_body={"chat_template_kwargs": {"enable_thinking": True}}), model)
+    assert out["reasoning_effort"] == rung
+    assert "extra_body" not in out
+
+
+@pytest.mark.parametrize("model, mode, levels, current", [
+    ("Mistral-5-Flash-1217-Uncensored", "effort", ["none", "low", "high", "max"], "max"),
+    ("mistral-small", "binary", ["none", "high"], "high"),
+])
+def test_the_app_is_offered_the_levels_the_model_has(monkeypatch, tmp_path, model, mode, levels, current):
+    from keryx_stream import panels
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"model:\n  default: {model}\n  provider: custom\n  reasoning_effort: xhigh\n")
+    monkeypatch.setattr(panels, "_config_file", lambda: cfg)
+    got = panels._reasoning_capabilities()["reasoning"]
+    assert (got["mode"], got["levels"], got["current"]) == (mode, levels, current)
+
+
 def test_middleware_only_touches_local_providers():
     mw = make_llm_request_middleware()
     assert mw(request=_req("high"), provider="openrouter", model="x") is None

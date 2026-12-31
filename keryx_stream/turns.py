@@ -98,6 +98,7 @@ class TurnTracker:
         self._clock = clock
         self._background = background
         self._watchdog: threading.Thread | None = None
+        self._closed = threading.Event()
 
     # -- helpers (call with the lock held) ------------------------------------
     @staticmethod
@@ -323,8 +324,12 @@ class TurnTracker:
                     closed += 1
         return closed
 
+    def close(self) -> None:
+        """The plugin is being unloaded: end the watchdog."""
+        self._closed.set()
+
     def _arm_watchdog(self) -> None:
-        if not self._background or (self._watchdog is not None and self._watchdog.is_alive()):
+        if self._closed.is_set() or not self._background or (self._watchdog is not None and self._watchdog.is_alive()):
             return
         with self._cond:
             if self._watchdog is not None and self._watchdog.is_alive():
@@ -333,9 +338,7 @@ class TurnTracker:
             self._watchdog.start()
 
     def _watch(self) -> None:
-        idle = threading.Event()
-        while True:
-            idle.wait(1.0)
+        while not self._closed.wait(1.0):
             try:
                 self.sweep()
             except Exception:

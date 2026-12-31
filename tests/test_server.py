@@ -3,6 +3,7 @@ import asyncio
 import json
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from keryx_stream import PluginConfig
@@ -63,6 +64,25 @@ async def test_stream_delivers_deltas_then_closes_on_stop():
         assert "event: delta" in text
         assert '"text": "hello"' in text  # coalesced into one frame
         assert "event: stop" in text
+
+
+@pytest.mark.asyncio
+async def test_the_stream_listens_before_it_answers(monkeypatch):
+    seen, prepare = [], web.StreamResponse.prepare
+
+    async def spy(self, request):
+        if request.path == "/keryx/stream" and not seen:  # aiohttp calls it again when done
+            seen.append(hub.has_subscribers("matrix", "!early"))
+            hub.publish_threadsafe("matrix", "!early", "delta", "first words")
+            hub.publish_threadsafe("matrix", "!early", "stop", None)
+        return await prepare(self, request)
+
+    monkeypatch.setattr(web.StreamResponse, "prepare", spy)
+    async with _client() as client:
+        resp = await client.get("/keryx/stream?platform=matrix&chat_id=!early", headers=AUTH)
+        assert "first words" in (await asyncio.wait_for(resp.read(), timeout=5.0)).decode()
+    assert seen == [True]
+    assert not hub.has_subscribers("matrix", "!early")
 
 
 @pytest.mark.asyncio

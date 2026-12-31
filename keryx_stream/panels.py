@@ -14,6 +14,8 @@ only ever sees names and labels.
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib
 import json
 import logging
 import os
@@ -34,6 +36,7 @@ from .thinking import (  # noqa: E402
 )
 from .thinking import is_dsv41 as _is_dsv41  # noqa: E402,F401
 from .thinking import is_glm53 as _is_glm53  # noqa: E402,F401
+from .thinking import is_mistral5 as _is_mistral5  # noqa: E402
 from .thinking import is_mistral_native as _is_mistral_native  # noqa: E402
 from .thinking import local_ladder as _local_ladder  # noqa: E402
 from .thinking import wire_effort as _wire_effort  # noqa: E402
@@ -110,8 +113,6 @@ def _effort_levels_for(provider: str, model: str) -> list[str] | None:
             levels = _re.kimi_supported_efforts(m)
         elif p == "copilot":
             # Gone in Hermes v0.23.3; looked up by name so the plugin still loads there.
-            import importlib
-
             gh_efforts = getattr(importlib.import_module("hermes_cli.models"), "github_model_reasoning_efforts", None)
             levels = (gh_efforts(m) or None) if gh_efforts else None
         elif p == "zai":
@@ -203,7 +204,7 @@ def _reasoning_capabilities(
 
     Levels come from Hermes's own per-provider effort tables (see ``_effort_levels_for``)
     — a Grok session gets Grok's ladder, not the local brain's. Local custom providers keep
-    the on-device rules (Mistral-native = binary switch; the patched qwen stack's ladder).
+    the on-device rules (older Mistral = binary switch; a local family's own ladder).
     """
     cfg_model = ""
     cfg_provider = ""
@@ -304,9 +305,9 @@ def _reasoning_capabilities(
         provider = cfg_provider
 
     local = provider == "custom" or provider.startswith("custom:") or provider in local_slugs
-    if local and _is_mistral_native(model):
-        # Mistral-native tokenizers accept only none/high on reasoning_effort — for them a
-        # binary switch is the honest declaration.
+    if local and _is_mistral_native(model) and not _is_mistral5(model):
+        # Mistral-native tokenizers before Mistral 5 accept only none/high on reasoning_effort —
+        # for them a binary switch is the honest declaration. Mistral 5 is graded (its ladder).
         reasoning: dict[str, Any] = {
             "mode": "binary",
             "levels": ["none", "high"],
@@ -529,8 +530,6 @@ def _moved(new_module: str, old_module: str, name: str):
     where older releases keep it. Hermes refuses to load a plugin that imports
     a retired path (`hermes plugins compat`), so the old home is only ever
     reached by name, on a release where the new module doesn't exist yet."""
-    import importlib
-
     try:
         return getattr(importlib.import_module(new_module), name)
     except (ImportError, AttributeError):
@@ -1056,6 +1055,20 @@ _KANBAN_ACTIONS: dict[str, str] = {
 }
 
 
+def _specify_triage(kb: Any) -> Any:
+    """Hermes' triage → todo call, or None: in kanban_db through v1.1.2, in kanban_triage.promote
+    after. The new one refuses a card Hermes parked for looping unless a person named it; here
+    the owner did."""
+    fn = getattr(kb, "specify_triage_task", None)
+    if callable(fn):
+        return fn
+    try:
+        fn = importlib.import_module("hermes_cli.kanban_triage.promote").specify_triage_task
+    except (ImportError, AttributeError):
+        return None
+    return functools.partial(fn, allow_loop_parked=True)
+
+
 def kanban_action(kb: Any, conn: Any, task_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     """One owner move on a card. ``action`` is a key of _KANBAN_ACTIONS; ``note``
     is optional (required for ``block``, which needs a reason the worker reads);
@@ -1084,7 +1097,7 @@ def kanban_action(kb: Any, conn: Any, task_id: str, payload: dict[str, Any]) -> 
     elif action == "promote" and before == "triage":
         # Out of triage the way `hermes kanban specify` lands it, minus the LLM rewrite: the
         # owner already wrote the brief. todo, then ready at once when no parent is open.
-        ok = bool(kb.specify_triage_task(conn, task_id, author=_kanban_owner()))
+        ok = bool(_specify_triage(kb)(conn, task_id, author=_kanban_owner()))
         why = "the card left triage"
     elif action == "promote":
         ok, why = kb.promote_task(conn, task_id, actor=_kanban_owner(), reason=note or None)
@@ -1182,8 +1195,6 @@ _SUB_FIELDS = ("task_id", "platform", "chat_id", "thread_id", "created_at")
 def _kanban_notify():
     """Home of the notify-sub helpers: `hermes_cli.kanban_db_notify` on current
     Hermes, `hermes_cli.kanban_db` itself on releases that predate the split."""
-    import importlib
-
     try:
         return importlib.import_module("hermes_cli.kanban_db_notify")
     except ImportError:
@@ -2206,6 +2217,10 @@ _CONFIG_KNOBS: dict[str, dict[str, Any]] = {
     "delegation_max_iterations": {
         "section": "delegation", "path": ["max_iterations"], "kind": "int",
         "min": 5, "max": 500, "default": 250,
+        # Hermes 1.0 dropped the 250 cap: the default is None (no ceiling) and
+        # 0 is one of its spellings of "unlimited". _knob_spec() switches the
+        # knob to that shape only on a Hermes whose default is None.
+        "unlimited": 0,
         "applies": "next session", "label": "Subagent turns", "group": "Delegation",
         "description": "Turn ceiling for one subagent.",
     },
@@ -2334,6 +2349,33 @@ def _knob_available(spec: dict[str, Any], defaults: dict | None) -> bool:
     return True
 
 
+def _knob_spec(spec: dict[str, Any], defaults: dict | None) -> dict[str, Any]:
+    """The knob as the running Hermes sees it.
+
+    A knob carrying `unlimited` (the int Hermes reads as "no cap") turns into
+    an uncapped-by-default knob when this Hermes' default for it is None:
+    absent from config.yaml then shows that value, the setter accepts it, and
+    the description says so. On an older Hermes with a numeric default the
+    table entry is used unchanged.
+    """
+    if "unlimited" not in spec or not isinstance(defaults, dict):
+        return spec
+    node: Any = defaults.get(spec["section"])
+    for part in spec["path"]:
+        if not isinstance(node, dict) or part not in node:
+            return spec
+        node = node[part]
+    if node is not None:
+        return spec
+    unlimited = spec["unlimited"]
+    return {
+        **spec,
+        "default": unlimited,
+        "min": min(spec.get("min", unlimited), unlimited),
+        "description": f"{spec['description']} {unlimited} = unlimited (the default).",
+    }
+
+
 def _config_locked() -> set:
     """Knob keys the operator has frozen: `keryx_stream.config_locked` in
     config.yaml (non-secret settings live there, not in the environment)."""
@@ -2354,6 +2396,7 @@ def config_knobs_snapshot() -> dict:
     for key, spec in _CONFIG_KNOBS.items():
         if not _knob_available(spec, defaults):
             continue
+        spec = _knob_spec(spec, defaults)
         value = _knob_value(cfg, spec)
         if value is None:
             value = spec["default"]
@@ -2378,8 +2421,10 @@ def config_knob_set(key: Any, value: Any) -> tuple[int, dict]:
     spec = _CONFIG_KNOBS.get(str(key or ""))
     if spec is None:
         return 400, {"error": {"message": f"unknown config key '{key}'"}}
-    if not _knob_available(spec, _hermes_defaults()):
+    defaults = _hermes_defaults()
+    if not _knob_available(spec, defaults):
         return 400, {"error": {"message": f"'{key}' is not a setting in this Hermes version"}}
+    spec = _knob_spec(spec, defaults)
     if str(key) in _config_locked():
         return 403, {"error": {"message": f"'{key}' is locked by the operator"}}
     kind = spec["kind"]
@@ -2638,13 +2683,34 @@ def logs_tail(lines_q: str) -> tuple[int, dict]:
         return 501, {"error": {"message": "no log source available on this install"}}
 
     try:
-        from agent.redact import redact_sensitive_text
-
-        text = redact_sensitive_text(text)
+        text = redact_outbound(text)
     except Exception:
         # Fail CLOSED: unredacted logs never leave the gateway.
         return 500, {"error": {"message": "log redaction unavailable"}}
     return 200, {"source": source, "lines": lines, "text": text}
+
+
+# ctx.redact_text (Hermes 1.0+), handed over by register(); None on older Hermes.
+_REDACT_TEXT: Any = None
+
+
+def set_redactor(fn: Any) -> None:
+    """Use the plugin context's ``redact_text`` for text leaving the gateway."""
+    global _REDACT_TEXT
+    _REDACT_TEXT = fn if callable(fn) else None
+
+
+def redact_outbound(text: str) -> str:
+    """Redact text bound for the phone; raises when no redactor can load, so
+    callers fail closed. ``force=True``: it leaves the machine, so the
+    operator's ``security.redact_secrets`` switch does not apply. Older Hermes
+    has no ``ctx.redact_text``; there the core helper is called directly."""
+    fn = _REDACT_TEXT
+    if fn is not None:
+        return fn(text, force=True)
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(text)
 
 
 # One swap at a time; a second tap while vLLM is still booting only hurts.
@@ -3276,9 +3342,7 @@ def update_probe() -> tuple[int, dict]:
         # Same fail-closed rule the log tail uses: unredacted output never leaves
         # the gateway, and a probe prints whatever the operator's script prints.
         try:
-            from agent.redact import redact_sensitive_text
-
-            out = redact_sensitive_text(out)
+            out = redact_outbound(out)
         except Exception:
             out = "(probe output withheld — redaction unavailable)"
         if len(out) > _PROBE_OUTPUT_MAX:
@@ -3539,7 +3603,7 @@ def _shipyard_routes(router: Any, check_auth) -> None:
 
 
 _KANBAN_REVIEW_CALLS = ("unblock_task", "complete_task", "reopen_review_task", "request_changes")
-_KANBAN_ACTION_CALLS = ("unblock_task", "promote_task", "specify_triage_task", "reclaim_task", "reassign_task",
+_KANBAN_ACTION_CALLS = ("unblock_task", "promote_task", "reclaim_task", "reassign_task",
                         "block_task", "complete_task", "archive_task")
 
 
@@ -3559,7 +3623,7 @@ def _kanban_actions_supported() -> bool:
         from hermes_cli import kanban_db as kb
     except Exception:
         return False
-    return all(callable(getattr(kb, name, None)) for name in _KANBAN_ACTION_CALLS)
+    return _specify_triage(kb) is not None and all(callable(getattr(kb, name, None)) for name in _KANBAN_ACTION_CALLS)
 
 
 def register_panel_routes(router: Any, check_auth) -> list[str]:

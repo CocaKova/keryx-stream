@@ -203,7 +203,8 @@ def test_edit_diff_frame_follows_the_end_frame(tmp_path):
     cbs = _make_hook_callbacks(PluginConfig(default_platform="cli"),
                                lambda *a: published.append(a), background=False)
     args = {"path": str(target), "content": "one\nTWO\nthree\n"}
-    cbs["pre_tool_call"](session_id="s1", tool_name="write_file", args=args, tool_call_id="c1", turn_id="t")
+    cbs["pre_tool_call"](session_id="s1", tool_name="write_file", args=args, tool_call_id="c1", turn_id="t",
+                         task_id="default")  # Hermes 1.1 reads no file without the task
     target.write_text(args["content"])
     cbs["post_tool_call"](session_id="s1", tool_name="write_file", args=args, tool_call_id="c1",
                           result=json.dumps({"success": True, "path": str(target)}), status="ok", turn_id="t")

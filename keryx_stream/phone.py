@@ -280,7 +280,7 @@ def read_result(answer: dict) -> str | dict:
         return json.dumps({"success": False, "error": str(answer["error"])}, ensure_ascii=False)
     messages = answer.get("messages") if isinstance(answer.get("messages"), list) else []
     out = {"success": True, "notice": UNTRUSTED, "count": len(messages), "messages": messages}
-    for k in ("hidden_codes", "note"):
+    for k in ("hidden_codes", "note", "bridge_stale"):
         if answer.get(k):
             out[k] = answer[k]
     photos = []
@@ -304,7 +304,8 @@ def read_result(answer: dict) -> str | dict:
     }
 
 
-def _bridge_read(args: dict) -> str | dict | None:
+def _bridge_read(args: dict) -> dict | None:
+    """The bridge's raw answer (``bridge_stale`` set when it looks stuck), or None to ask the phone."""
     from .rcs import BridgeError
     from .rcs import bridge as rcs
     if not rcs.configured() or not rcs.reads_on():
@@ -312,7 +313,7 @@ def _bridge_read(args: dict) -> str | dict | None:
     try:
         if not rcs.status().get("connected"):
             return None
-        return read_result(rcs.read(args))
+        return rcs.read(args)
     except (BridgeError, ValueError, TypeError):
         logger.warning("keryx-stream: bridge read failed; asking the phone", exc_info=True)
         return None
@@ -327,14 +328,23 @@ def make_read_handler(bridge: PhoneBridge):
             return _error(problem)
         # The Google Messages bridge (rcs.py) when it is paired and the phone's read switch is on:
         # every conversation, both directions, phone awake or not. Any trouble → the phone.
+        # A bridge that looks stuck (logged in, nothing new for hours) is not the answer on its own:
+        # the phone goes first, and whichever answer is used says the bridge may be missing texts.
         via_bridge = _bridge_read(args)
-        if via_bridge is not None:
-            return via_bridge
+        stale = str((via_bridge or {}).get("bridge_stale") or "")
+        if via_bridge is not None and not stale:
+            return read_result(via_bridge)
         if not session_id:
-            return _error(NO_PHONE)
+            return read_result(via_bridge) if via_bridge is not None else _error(NO_PHONE)
         # No call id (a hook that didn't hand one over): the Link matches the session's next answer.
         answer = bridge.wait(str(session_id), call_id, READ_TIMEOUT_S)
-        return read_result(answer) if answer is not None else json.dumps({"success": False, "error": NO_PHONE})
+        if answer is not None:
+            if stale and not answer.get("error"):
+                answer = {**answer, "bridge_stale": stale + " These came from the phone instead."}
+            return read_result(answer)
+        if via_bridge is not None:
+            return read_result(via_bridge)
+        return json.dumps({"success": False, "error": NO_PHONE})
 
     return handle
 

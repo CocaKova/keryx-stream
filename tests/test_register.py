@@ -205,6 +205,7 @@ def test_register_forwards_when_port_taken(monkeypatch):
         def __init__(self, url, token, resolve=None):
             created.append((url, token))
             self.publish = lambda *a: None
+            self.close = lambda: None
 
     import keryx_stream.forwarder as fwd
     monkeypatch.setattr(fwd, "Forwarder", FakeForwarder)
@@ -340,3 +341,35 @@ def test_interim_already_in_the_open_text_run_is_suppressed():
                               already_streamed=False, turn_id="t")
     interims = [t for _, _, e, t in published if e == "interim"]
     assert interims == ["Something else."]
+
+
+def test_post_llm_call_hands_the_side_question_token_to_suggestions(monkeypatch):
+    from keryx_stream import suggestions
+
+    calls = []
+    monkeypatch.setattr(suggestions, "after_turn", lambda ask, token: calls.append((ask, token)))
+    ask = object()
+    cbs = _make_hook_callbacks(PluginConfig(stop_quiet_ms=0), lambda *a: None, background=False,
+                               side_question=ask)
+    cbs["post_llm_call"](session_id="s1", turn_id="t1", assistant_response="hi")
+    cbs["post_llm_call"](session_id="s1", turn_id="t2", assistant_response="hi",
+                         side_question_token="tok")
+    assert calls == [(ask, "tok")]
+    # Older Hermes: no ctx.side_question, the token (never sent there anyway) is ignored.
+    calls.clear()
+    plain = _make_hook_callbacks(PluginConfig(stop_quiet_ms=0), lambda *a: None, background=False)
+    plain["post_llm_call"](session_id="s1", turn_id="t3", side_question_token="tok")
+    assert calls == []
+
+
+def test_redaction_prefers_the_context_helper(monkeypatch):
+    from keryx_stream import panels
+
+    seen = []
+    monkeypatch.setattr(panels, "_REDACT_TEXT", None)
+    panels.set_redactor(lambda text, force=False: seen.append(force) or "clean")
+    try:
+        assert panels.redact_outbound("sk-secret") == "clean"
+        assert seen == [True]  # it leaves the machine: always redacted
+    finally:
+        panels.set_redactor(None)

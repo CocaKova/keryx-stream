@@ -31,7 +31,23 @@ library](https://www.nayuki.io/page/qr-code-generator-library) (MIT), bundled un
 
 ## Install
 
-From a clone. The package is not published on PyPI.
+On Hermes 1.1 or newer, let Hermes install it:
+
+```bash
+hermes plugins install CocaKova/keryx-stream --enable
+hermes gateway restart
+curl -s localhost:8646/keryx/health    # {"ok": true, "version": "0.11.1", "features": [...]}
+```
+
+Hermes then keeps it up to date by itself: it checks once a day and loads a new version without a
+restart. A version that asks for more access waits for your OK. Turn that off with
+`hermes config set plugins.auto_apply false`, or update by hand with `hermes plugins update keryx-stream`.
+
+**Coming from a clone or a copy?** Remove the old folder first, or Hermes finds the plugin twice:
+`rm -r ~/.hermes/plugins/keryx_stream` (a link is removed with `rm`). Your settings, your key and your
+paired phones stay; they are not in that folder.
+
+On an older Hermes, install from a clone and update it with `git pull` and a gateway restart:
 
 ```bash
 git clone https://github.com/CocaKova/keryx-stream.git
@@ -39,8 +55,9 @@ cd keryx-stream
 ./install.sh            # symlinks the package into ~/.hermes/plugins/ (or --copy)
 hermes plugins enable keryx-stream
 hermes gateway restart
-curl -s localhost:8646/keryx/health    # {"ok": true, "version": "0.7.0", "features": [...]}
 ```
+
+The package is not published on PyPI.
 
 `install.sh` honors `HERMES_HOME` and prints the config block and the token you still need to set.
 Hermes loads a user plugin only once it is **enabled**; without that step the plugin is discovered and
@@ -65,11 +82,7 @@ To set it up by hand instead: Settings → **Hermes Link**, Gateway URL `http://
 ln -s "$PWD/keryx_stream" ~/.hermes/plugins/keryx_stream
 ```
 
-**pip, from the clone.** Hermes discovers it through the `hermes_agent.plugins` entry point:
-
-```bash
-pip install -e .
-```
+**pip** is no longer a way in (since 0.11.1): use one of the above.
 
 </details>
 
@@ -203,6 +216,18 @@ display:
 
 `KERYX_THINKING_KWARGS=off` in the environment turns the reasoning middleware off without editing
 config.
+
+**Hermes 1.0 extras (optional).** On Hermes 1.0 or newer the plugin uses two plugin-context helpers
+when they exist, and keeps the older paths otherwise:
+
+- `ctx.redact_text` redacts the log tail and update-probe output the app can read (always, whatever
+  `security.redact_secrets` says, because that text leaves the machine).
+- `ctx.side_question` refreshes the app's starter suggestions right after a turn, on the prompt cache
+  that turn warmed, instead of a separate call to the auxiliary model. It runs only when the
+  suggestions are past their six-hour lifetime, and only with your consent: the manifest declares
+  `llm.side_question`, and Hermes uses it only once you grant it
+  (`plugins.entries.keryx-stream.granted_capabilities: [llm.side_question]`; `hermes plugins
+  capabilities` shows the state). Without the grant nothing changes.
 
 ### Routes that can change the host
 

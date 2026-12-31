@@ -100,3 +100,61 @@ def test_a_failed_generation_is_not_retried_at_once(tmp_path):
         time.sleep(0.02)
     assert cache.get(home)["pending"] is False
     assert len(calls) == 1
+
+
+# --- Hermes 1.0+: ctx.side_question on the turn's warm cache --------------------
+
+def _seed(cache, home, age):
+    cache._write(home, ["old"])
+    data = json.loads(cache._path(home).read_text())
+    data["generated_at"] -= age
+    cache._path(home).write_text(json.dumps(data))
+
+
+def _wait_idle(cache, home):
+    import time as _t
+
+    for _ in range(200):
+        with cache._lock:
+            if str(home) not in cache._running:
+                return
+        _t.sleep(0.01)
+
+
+def test_side_prompt_fits_the_cap():
+    titles = [f"Topic number {i} " + "x" * 80 for i in range(40)]
+    text = sg.side_prompt(titles, "n" * 1500)
+    assert len(text) <= sg.SIDE_PROMPT_MAX_CHARS
+    assert "Topic number 0" in text and "JSON" in text
+
+
+def test_side_refresh_only_when_the_app_asked_and_it_is_stale(tmp_path, monkeypatch):
+    monkeypatch.setattr(sg, "recent_titles", lambda home: ["Garden plans"])
+    monkeypatch.setattr(sg, "user_notes", lambda home: "")
+    asked = []
+    cache = sg.SuggestionCache()
+    ask = lambda prompt: asked.append(prompt) or '{"prompts": ["Water the beds"]}'  # noqa: E731
+    assert cache.refresh_via(tmp_path, ask) is False  # never asked: no cache, no spend
+    _seed(cache, tmp_path, 0)
+    assert cache.refresh_via(tmp_path, ask) is False  # fresh: token left for others
+    _seed(cache, tmp_path, sg.CACHE_TTL_S + 1)
+    assert cache.refresh_via(tmp_path, ask) is True
+    _wait_idle(cache, tmp_path)
+    assert len(asked) == 1 and "Garden plans" in asked[0]
+    assert cache._read(tmp_path)["prompts"] == ["Water the beds"]
+
+
+def test_side_refresh_without_an_answer_keeps_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(sg, "recent_titles", lambda home: ["Garden plans"])
+    monkeypatch.setattr(sg, "user_notes", lambda home: "")
+    cache = sg.SuggestionCache()
+    _seed(cache, tmp_path, sg.CACHE_TTL_S + 1)
+    assert cache.refresh_via(tmp_path, lambda prompt: None) is True
+    _wait_idle(cache, tmp_path)
+    assert cache._read(tmp_path)["prompts"] == ["old"]
+    assert str(tmp_path) not in cache._failed_at  # the cold path stays available
+
+
+def test_after_turn_passes_the_token_and_ignores_none():
+    assert sg.after_turn(lambda *a, **k: "x", "") is False
+    assert sg.after_turn(None, "tok") is False

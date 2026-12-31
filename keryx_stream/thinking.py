@@ -22,7 +22,8 @@ which reaches the request by the same route on the next session.
 
 Mistral-native exception: vLLM's ``--tokenizer-mode mistral`` rejects any
 request carrying ``chat_template_kwargs`` (HTTP 400); its dial is the top-level
-``reasoning_effort`` restricted to ``none``/``high``.
+``reasoning_effort`` alone. Before Mistral 5 that took only ``none``/``high``; Mistral 5's
+own encoder grades it low / high / max (``mistral5`` below).
 
 Kill switch: ``KERYX_THINKING_KWARGS=off`` in the environment, or
 ``keryx_stream.thinking_kwargs: false`` in config.yaml.
@@ -40,6 +41,12 @@ def is_mistral_native(model: str) -> bool:
     """Models served via vLLM's ``--tokenizer-mode mistral`` (name heuristic)."""
     normalized = (model or "").strip().lower()
     return normalized.startswith("mistral") or "/mistral" in normalized
+
+
+def is_mistral5(model: str) -> bool:
+    """Mistral 5 (Flash, Nano, its preview's name): a graded dial, still on the top-level field only."""
+    m = (model or "").strip().lower()
+    return any(t in m for t in ("mistral-5", "mistral5", "nemochonk"))
 
 
 def is_glm53(model: str) -> bool:
@@ -68,11 +75,15 @@ LOCAL_TEMPLATE_EFFORTS: dict[str, tuple] = {
     # hy4  high / max; anything else is HTTP 400 "should be no_think/high/max" (vLLM hy_v4
     #      template, 2026-11-22). Off is the template word ``no_think`` (enable_thinking is ignored).
     "hy4": ("high", "max"),
+    # mistral5  low / high / max, the encoder's own settings (tekken.json model_settings_builder);
+    #           every other word lands on one of the three. Measured on Flash 1217, 2026-12-27.
+    "mistral5": ("low", "high", "max"),
 }
 LOCAL_TEMPLATE_OVERRIDES: dict[str, dict[str, str]] = {
     "glm53": GLM53_LOCAL_OVERRIDES,
     "dsv41": {"ultra": "max"},
     "hy4": {"minimal": "high", "low": "high", "medium": "high", "xhigh": "max", "ultra": "max"},
+    "mistral5": {"minimal": "low", "medium": "high", "xhigh": "max", "ultra": "max"},
 }
 # A family whose template has its own word for thinking-off (sent on both fields).
 LOCAL_TEMPLATE_OFF: dict[str, str] = {"hy4": "no_think"}
@@ -90,6 +101,8 @@ def local_template_family(model: str) -> str | None:
         return "glm53"
     if is_dsv41(model):
         return "dsv41"
+    if is_mistral5(model):
+        return "mistral5"
     return None
 
 
@@ -173,13 +186,17 @@ def map_request(request: dict[str, Any], model: str) -> dict[str, Any] | None:
     enabled = effort not in ("none", "")
     out = dict(request)
     extra = dict(out.get("extra_body") or {})
-    if is_mistral_native(model):
+    if is_mistral_native(model) or is_mistral5(model):
         extra.pop("chat_template_kwargs", None)  # a Mistral tokenizer 400s on it
         if extra:
             out["extra_body"] = extra
         else:
             out.pop("extra_body", None)
-        out["reasoning_effort"] = "high" if enabled else "none"
+        if not enabled:
+            out["reasoning_effort"] = "none"
+        else:
+            # Collapsing every level to "high" here silently ignored the dial on Mistral 5.
+            out["reasoning_effort"] = (wire_effort(effort, model) if is_mistral5(model) else None) or "high"
         return out
     ctk = dict(extra.get("chat_template_kwargs") or {})
     ctk["enable_thinking"] = enabled
