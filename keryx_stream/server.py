@@ -158,12 +158,14 @@ def build_app(config) -> object:
                 "X-Accel-Buffering": "no",
             },
         )
-        await resp.prepare(request)
+        # Listen before the 200 goes out: a client may send its prompt the moment it sees the
+        # headers, and a delta published in between would be lost.
         sub = hub.subscribe(platform, chat_id)
         followed = None
-        if str(platform).strip().lower() == follow_mod.FOLLOW_PLATFORM and await asyncio.to_thread(_can_follow):
-            followed = follows.attach(chat_id, request.query.get("profile", "").strip())
         try:
+            await resp.prepare(request)
+            if str(platform).strip().lower() == follow_mod.FOLLOW_PLATFORM and await asyncio.to_thread(_can_follow):
+                followed = follows.attach(chat_id, request.query.get("profile", "").strip())
             while True:
                 try:
                     first = await asyncio.wait_for(sub.queue.get(), timeout=20.0)

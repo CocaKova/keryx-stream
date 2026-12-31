@@ -12,7 +12,7 @@ authors = [{ name = "CocaKova" }]
 dependencies = ["aiohttp>=3.9"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio"]
+dev = ["pytest", "pytest-asyncio", "pyyaml"]
 
 [project.urls]
 Homepage = "https://github.com/CocaKova/keryx-stream"

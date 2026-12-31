@@ -14,6 +14,8 @@ only ever sees names and labels.
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib
 import json
 import logging
 import os
@@ -111,8 +113,6 @@ def _effort_levels_for(provider: str, model: str) -> list[str] | None:
             levels = _re.kimi_supported_efforts(m)
         elif p == "copilot":
             # Gone in Hermes v0.23.3; looked up by name so the plugin still loads there.
-            import importlib
-
             gh_efforts = getattr(importlib.import_module("hermes_cli.models"), "github_model_reasoning_efforts", None)
             levels = (gh_efforts(m) or None) if gh_efforts else None
         elif p == "zai":
@@ -530,8 +530,6 @@ def _moved(new_module: str, old_module: str, name: str):
     where older releases keep it. Hermes refuses to load a plugin that imports
     a retired path (`hermes plugins compat`), so the old home is only ever
     reached by name, on a release where the new module doesn't exist yet."""
-    import importlib
-
     try:
         return getattr(importlib.import_module(new_module), name)
     except (ImportError, AttributeError):
@@ -1057,6 +1055,20 @@ _KANBAN_ACTIONS: dict[str, str] = {
 }
 
 
+def _specify_triage(kb: Any) -> Any:
+    """Hermes' triage → todo call, or None: in kanban_db through v1.1.2, in kanban_triage.promote
+    after. The new one refuses a card Hermes parked for looping unless a person named it; here
+    the owner did."""
+    fn = getattr(kb, "specify_triage_task", None)
+    if callable(fn):
+        return fn
+    try:
+        fn = importlib.import_module("hermes_cli.kanban_triage.promote").specify_triage_task
+    except (ImportError, AttributeError):
+        return None
+    return functools.partial(fn, allow_loop_parked=True)
+
+
 def kanban_action(kb: Any, conn: Any, task_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     """One owner move on a card. ``action`` is a key of _KANBAN_ACTIONS; ``note``
     is optional (required for ``block``, which needs a reason the worker reads);
@@ -1085,7 +1097,7 @@ def kanban_action(kb: Any, conn: Any, task_id: str, payload: dict[str, Any]) -> 
     elif action == "promote" and before == "triage":
         # Out of triage the way `hermes kanban specify` lands it, minus the LLM rewrite: the
         # owner already wrote the brief. todo, then ready at once when no parent is open.
-        ok = bool(kb.specify_triage_task(conn, task_id, author=_kanban_owner()))
+        ok = bool(_specify_triage(kb)(conn, task_id, author=_kanban_owner()))
         why = "the card left triage"
     elif action == "promote":
         ok, why = kb.promote_task(conn, task_id, actor=_kanban_owner(), reason=note or None)
@@ -1183,8 +1195,6 @@ _SUB_FIELDS = ("task_id", "platform", "chat_id", "thread_id", "created_at")
 def _kanban_notify():
     """Home of the notify-sub helpers: `hermes_cli.kanban_db_notify` on current
     Hermes, `hermes_cli.kanban_db` itself on releases that predate the split."""
-    import importlib
-
     try:
         return importlib.import_module("hermes_cli.kanban_db_notify")
     except ImportError:
@@ -3593,7 +3603,7 @@ def _shipyard_routes(router: Any, check_auth) -> None:
 
 
 _KANBAN_REVIEW_CALLS = ("unblock_task", "complete_task", "reopen_review_task", "request_changes")
-_KANBAN_ACTION_CALLS = ("unblock_task", "promote_task", "specify_triage_task", "reclaim_task", "reassign_task",
+_KANBAN_ACTION_CALLS = ("unblock_task", "promote_task", "reclaim_task", "reassign_task",
                         "block_task", "complete_task", "archive_task")
 
 
@@ -3613,7 +3623,7 @@ def _kanban_actions_supported() -> bool:
         from hermes_cli import kanban_db as kb
     except Exception:
         return False
-    return all(callable(getattr(kb, name, None)) for name in _KANBAN_ACTION_CALLS)
+    return _specify_triage(kb) is not None and all(callable(getattr(kb, name, None)) for name in _KANBAN_ACTION_CALLS)
 
 
 def register_panel_routes(router: Any, check_auth) -> list[str]:

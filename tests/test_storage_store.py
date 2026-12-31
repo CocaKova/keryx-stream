@@ -84,6 +84,12 @@ def test_attribute_filter_suppresses_age_default(home):
     assert ks.sessions_prune({"dry_run": True, "max_messages": 100, "older_than_days": 90})["matched"] == 1
 
 
+def test_a_filter_this_hermes_lacks_is_refused_not_ignored():
+    assert storage.prune_criteria(title_like="x", not_a_filter=None).title_like == "x"
+    with pytest.raises(ValueError, match="not_a_filter"):
+        storage.prune_criteria(not_a_filter=1)
+
+
 def test_session_row(home):
     _seed(home, "s1", 1)
     row = storage.get_session_row("s1")

@@ -11,6 +11,7 @@ tests/test_hermes_compat.py checks plain ``from`` imports against a single Herme
 """
 from __future__ import annotations
 
+import dataclasses
 import importlib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -81,7 +82,14 @@ def media_root() -> str:
 
 
 def prune_criteria(**fields: Any) -> Any:
-    return importlib.import_module("persistence.housekeeping.maintenance").PruneCriteria(**fields)
+    """Hermes' prune filters. One this Hermes no longer has (the cost pair, gone after v1.1.2) is
+    dropped only while unset; a set one is refused, since ignoring it would prune more than asked."""
+    cls = importlib.import_module("persistence.housekeeping.maintenance").PruneCriteria
+    known = {f.name for f in dataclasses.fields(cls)}
+    gone = sorted(k for k, v in fields.items() if k not in known and v is not None)
+    if gone:
+        raise ValueError(f"this Hermes cannot filter by {', '.join(gone)}")
+    return cls(**{k: v for k, v in fields.items() if k in known})
 
 
 def after_sessions_removed(store: Any, deleted_ids: Any, sessions_dir: Any) -> None:
